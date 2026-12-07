@@ -1,0 +1,91 @@
+name: build
+
+# The browser (browser.elf) built from this tree, against the engine and the title of the upstream release the
+# tree is based on (ENGINE_RELEASE), its unit tests on the PC, and a whole installer (BrowserPS5.elf) with the new
+# browser in that release's pack. WebKit itself is not built here (it takes a machine of its own): its library,
+# processes and the title come from the release, and only WebKit's public C headers are fetched (ci/).
+
+on:
+  push:
+    branches: [dev, 'fix/**']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version written by the installer (empty: VERSION + ".<run number>")'
+        required: false
+
+env:
+  ENGINE_RELEASE: v1.0.0-rc17
+  PS5_PAYLOAD_SDK: /opt/ps5-payload-sdk
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang-18 lld-18 llvm-18 \
+            python3 xz-utils rsync zlib1g-dev ca-certificates wget
+
+      - name: PS5 payload SDK with its ports (ps5-payload-dev/pacbrew-repo)
+        run: |
+          wget -q https://github.com/ps5-payload-dev/pacbrew-repo/releases/latest/download/ps5-payload-dev.tar.gz
+          sudo tar xf ps5-payload-dev.tar.gz -C /
+          rm ps5-payload-dev.tar.gz
+          ls /opt/ps5-payload-sdk/target/user/homebrew/lib | grep -E '^lib(curl|psl|ssl|crypto|z|lzma|archive|bz2|zstd)\.a$'
+
+      - name: The engine and the title of the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/webkit/lib"
+          gh release download "$ENGINE_RELEASE" -R ramalhoboss/BrowserPS5 -p BrowserPS5.elf -D "$RUNNER_TEMP/release"
+          python3 ci/unpack-release.py "$RUNNER_TEMP/release/BrowserPS5.elf" "$RUNNER_TEMP/release/pack.tar"
+          tar -xf "$RUNNER_TEMP/release/pack.tar" -C "$RUNNER_TEMP/release" \
+            user/homebrew/lib/libWebKitFull.so.SOVERSION data/homebrew/PPSA97024/browser.elf
+          cp "$RUNNER_TEMP/release/user/homebrew/lib/libWebKitFull.so.SOVERSION" "$RUNNER_TEMP/webkit/lib/libWebKit.so.SOVERSION"
+          ls -la "$RUNNER_TEMP/webkit/lib" "$RUNNER_TEMP/release/data/homebrew/PPSA97024"
+
+      - name: WebKit's headers (cache)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/webkit-src
+          key: webkit-headers-${{ hashFiles('poc/webkit/build-webkit.sh', 'ci/webkit-headers.sh') }}
+
+      - name: WebKit's headers
+        run: bash ci/webkit-headers.sh "$RUNNER_TEMP/webkit"
+
+      - name: Unit tests (PC)
+        run: make -C poc/browser test
+
+      - name: The browser (browser.elf)
+        run: bash ci/build-ui.sh "$RUNNER_TEMP/webkit" out
+
+      - name: The installer (BrowserPS5.elf) with the new browser
+        run: |
+          base=$(cat poc/release-rn/VERSION)
+          version="${{ github.event.inputs.version }}"
+          [ -n "$version" ] || version="$base.${{ github.run_number }}"
+          W="$RUNNER_TEMP/rel"; mkdir -p "$W" out/release
+          python3 ci/repack.py "$RUNNER_TEMP/release/pack.tar" "$W/pack.tar" data/homebrew/PPSA97024/browser.elf=out/browser.elf
+          xz -6e -T0 -c "$W/pack.tar" > "$W/pack.tar.xz"
+          xz -t "$W/pack.tar.xz"
+          sha=$(sha256sum "$W/pack.tar" | cut -d' ' -f1)
+          printf '#define RELEASE_VERSION "%s"\n#define RELEASE_PACK "%s"\n#define RELEASE_PACK_SHA256 "%s"\n' \
+            "$version" "$W/pack.tar.xz" "$sha" > "$W/release.h"
+          make -C poc/release-rn WORK="$W" OUT="$GITHUB_WORKSPACE/out/release" all
+          cp poc/release-rn/send.ps1 out/release/
+          (cd out/release && sha256sum BrowserPS5.elf BrowserPS5-uninstall.elf BrowserPS5-uninstall-all.elf BrowserPS5-check.elf > SHA256SUMS.txt)
+          echo "$version" > out/release/VERSION.txt
+          cat out/release/SHA256SUMS.txt
+          ls -la out/release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BrowserPS5-${{ github.run_number }}
+          path: |
+            out/browser.elf
+            out/release/

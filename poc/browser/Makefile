@@ -498,6 +498,11 @@ ifdef APP_RN
                play_after_elf.o share.o update.o update_net.o update_after_elf.o
 endif
 
+# The SDK's ports the UI links besides curl: brotli and zstd only where the sysroot has them (the build
+# machine's curl was built with brotli; ps5-payload-dev's pacbrew-repo, which the CI uses, has none), each in its
+# own wildcard so that their order stays.
+UI_OPTIONAL_LIBS := $(wildcard $(HB)/lib/libbrotlidec.a) $(wildcard $(HB)/lib/libbrotlicommon.a) $(wildcard $(HB)/lib/libzstd.a)
+
 # REMOTE_UI: the pause when the system is over the app (title/remote.h).
 UI_FLAGS := -DREMOTE_UI -I$(TITLE)
 GPU_COMPOSITING ?= 1
@@ -515,8 +520,8 @@ $(TITLE)/browser_ui.elf: main.cpp $(UI_OBJS) address.h overlay.h settings.h dl_r
                          ../webkit/gpu/bps5_layer.h $(TITLE)/remote.h $(TITLE)/link.h
 	@test -n "$(WEBKIT_LIB)" || { echo "libWebKit not found in $(WEBKIT_BUILD)/lib"; exit 1; }
 	$(CXX) $(CXXFLAGS) $(UI_FLAGS) -o $@ main.cpp $(UI_OBJS) \
-	    $(WEBKIT_LIB) $(HB)/lib/libcurl.a $(HB)/lib/libpsl.a $(HB)/lib/libssl.a $(HB)/lib/libcrypto.a \
-	    $(HB)/lib/libbrotlidec.a $(HB)/lib/libbrotlicommon.a $(HB)/lib/libz.a \
+	    $(WEBKIT_LIB) $(UI_ARCHIVE_LIBS) $(HB)/lib/libcurl.a $(HB)/lib/libpsl.a $(HB)/lib/libssl.a $(HB)/lib/libcrypto.a \
+	    $(UI_OPTIONAL_LIBS) $(HB)/lib/libz.a \
 	    -lSceSystemService -lSceUserService -lSceNotification
 
 browser_gpu.elf: $(LAUNCHER)/launcher.c $(TITLE)/browser_ui.elf $(PL)/launcher_proto.h ../webkit/ipc-transport/ipc_transport.h
