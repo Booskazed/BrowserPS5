@@ -5041,10 +5041,45 @@ unique_path(const char* dir, const char* name, char* out, size_t size) {
 }
 
 
+// 2026-12-07: /data is /user/data seen through a mount of its own (the same disk, the same st_dev), and rename()
+// from one mount to another is refused (EXDEV). A download from PARTIAL_DIR (/user/...) into /data/downloads was
+// then copied whole by move_thread(): 222 GB on the user's console, twice its room on a disk that had 105 GB free,
+// an hour, and the file lost had the app closed meanwhile (partial_clean()). The same rename with both paths
+// written under /user is instant. Otherwise errno stays EXDEV: the copy, as before.
+static void
+data_as_user(const char* path, char* out, size_t size) {
+  if(!strncmp(path, "/data/", 6)) {
+    snprintf(out, size, "/user%s", path);
+  } else {
+    snprintf(out, size, "%s", path);
+  }
+}
+
+static int
+rename_same_disk(const char* from, const char* to) {
+  if(!rename(from, to)) {
+    return 0;
+  }
+  if(errno != EXDEV) {
+    return -1;
+  }
+  char a[1200], b[1200];
+  data_as_user(from, a, sizeof(a));
+  data_as_user(to, b, sizeof(b));
+  if((strcmp(a, from) || strcmp(b, to)) && !rename(a, b)) {
+    POC_LOG("moved by its /user path (%s), not copied", b);
+    return 0;
+  }
+  errno = EXDEV;
+  return -1;
+}
+
+
 typedef struct move_job {
-  int id;
+  int id;               // 0: a move a session before left (done_finish()), with no line in the list
   char from[600];
   char to[1024];
+  char note[620];       // that one's note (done_keep_all()): removed once the move is done
   bool ok;
 } move_job_t;
 
@@ -5063,6 +5098,9 @@ move_done(void* arg) {
   }
   POC_LOG("download %d: %s", job->id, job->ok ? "copied into its folder"
                                                : "could NOT be copied into its folder");
+  if(job->note[0] && job->ok) {
+    unlink(job->note);
+  }
   free(job);
 }
 
@@ -5164,7 +5202,7 @@ download_move(download_t* d) {
   }
 #endif
   unique_path(d->dir, d->name, d->path, sizeof(d->path));
-  if(!rename(d->partial, d->path)) {
+  if(!rename_same_disk(d->partial, d->path)) {
     d->state = DL_DONE;
 #ifdef APP_RN
     if(d->cheat) {
@@ -8574,6 +8612,176 @@ downloads_tell(void) {
 }
 
 
+// 2026-12-07: a download all in, but not in its folder yet when the browser closes (its copy to another drive
+// under way, or its folder still to be chosen, or its copy failed), was removed with the rest by the next
+// session's partial_clean(): on the user's console, a 222 GB file an hour after its download ended. Now it gets
+// a note beside its file ("<partial>.done": its folder, its name, its size and the copy that was being made), its
+// file is kept, and the next session finishes the move by itself (done_finish()). A folder still to be chosen
+// is the setting's for its kind (download_dir()).
+#define DONE_SUFFIX ".done"
+
+// The note of the file partial (written whole, then renamed into place); false when it could not be.
+static bool
+done_write(const char* partial, long long total, const char* dir, const char* name, const char* copy) {
+  char note[720], fresh[730];
+  snprintf(note, sizeof(note), "%s" DONE_SUFFIX, partial);
+  snprintf(fresh, sizeof(fresh), "%s.new", note);
+  FILE* f = fopen(fresh, "w");
+  if(!f) {
+    return false;
+  }
+  fprintf(f, "bps5done 1\ntotal %lld\ndir %s\nname %s\ncopy %s\nend\n", total, dir, name, copy);
+  bool fine = !fflush(f) && !fsync(fileno(f));
+  fine = !fclose(f) && fine;
+  if(fine && !rename(fresh, note)) {
+    return true;
+  }
+  unlink(fresh);
+  return false;
+}
+
+static void
+done_keep_all(void) {
+  for(download_t& d : downloads) {
+    struct stat st;
+    if(!d.id || !d.written || d.extension || d.torrent
+       || (d.state != DL_MOVING && d.state != DL_WAITING && d.state != DL_FAILED)
+       || stat(d.partial, &st) || (d.total > 0 && st.st_size != d.total)) {
+      continue;
+    }
+    const char* dir = d.chosen && d.dir[0] ? d.dir : download_dir(d.kind);
+    const char* copy = d.state == DL_MOVING ? d.path : "";
+    if(!dir[0] || !d.name[0] || strpbrk(dir, "\r\n") || strpbrk(d.name, "\r\n/") || strpbrk(copy, "\r\n")) {
+      continue;
+    }
+    if(done_write(d.partial, (long long)st.st_size, dir, d.name, copy)) {
+      POC_LOG("download %d: all in, not in its folder yet: kept for the next session (%s" DONE_SUFFIX ")", d.id, d.partial);
+    }
+  }
+}
+
+// partial_clean_in(): a file with a note is kept.
+static bool
+done_noted(const char* partial) {
+  char note[720];
+  struct stat st;
+  snprintf(note, sizeof(note), "%s" DONE_SUFFIX, partial);
+  return !stat(note, &st);
+}
+
+// One note: the file goes into its folder, renamed (the same disk) or copied by move_thread() (another one).
+static void
+done_finish(const char* note) {
+  char line[1200], dir[512] = "", name[256] = "", copy[1024] = "", partial[600], to[1024];
+  long long total = -1;
+  bool head = false, end = false;
+  struct stat st;
+  static char seen[16][720];  // a note is read once a session: two settings may name one folder (its notes read
+  static int seen_count;      // twice), and the copy started for it must never be taken for one cut short
+
+  for(int i = 0; i < seen_count; i++) {
+    if(!strcmp(seen[i], note)) {
+      return;
+    }
+  }
+  if(seen_count == 16) {
+    return;
+  }
+  snprintf(seen[seen_count++], sizeof(seen[0]), "%s", note);
+  FILE* f = fopen(note, "r");
+  if(!f) {
+    return;
+  }
+  while(fgets(line, sizeof(line), f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    if(!strcmp(line, "bps5done 1")) {
+      head = true;
+    } else if(!strncmp(line, "total ", 6)) {
+      total = atoll(line + 6);
+    } else if(!strncmp(line, "dir ", 4)) {
+      snprintf(dir, sizeof(dir), "%s", line + 4);
+    } else if(!strncmp(line, "name ", 5)) {
+      snprintf(name, sizeof(name), "%s", line + 5);
+    } else if(!strncmp(line, "copy ", 5)) {
+      snprintf(copy, sizeof(copy), "%s", line + 5);
+    } else if(!strcmp(line, "end")) {
+      end = true;
+    }
+  }
+  fclose(f);
+  const size_t n = strlen(note) - (sizeof(DONE_SUFFIX) - 1);
+  snprintf(partial, sizeof(partial), "%.*s", (int)n, note);
+  if(!head || !end || total < 0 || !name[0] || strchr(name, '/') || stat(partial, &st) || st.st_size != total) {
+    POC_LOG("downloads: the note %s is not one, or its file is gone: removed", note);
+    unlink(note);
+    return;
+  }
+  if(copy[0] && !stat(copy, &st) && S_ISREG(st.st_mode)) {
+    if(st.st_size == total) {  // the copy had ended as the browser closed: only the file of before is left
+      unlink(partial);
+      unlink(note);
+      POC_LOG("downloads: %s was in its folder already", copy);
+      return;
+    }
+    unlink(copy);  // a copy of this browser's cut short (O_EXCL, its own name): made again
+  }
+  if(!path_allowed(dir) || mkdirs(dir)) {  // a USB drive that is not there now: another session
+    POC_LOG("downloads: %s waits for its folder %s", name, dir);
+    return;
+  }
+  unique_path(dir, name, to, sizeof(to));
+  if(!rename_same_disk(partial, to)) {
+    unlink(note);
+    POC_LOG("downloads: %s, left by a session before, is in its folder now: %s", name, to);
+    return;
+  }
+  if(errno != EXDEV) {
+    POC_LOG("downloads: %s could not go into %s (%s): kept", name, dir, strerror(errno));
+    return;
+  }
+  move_job_t* job = (move_job_t*)calloc(1, sizeof(*job));
+  pthread_t thread;
+  if(!job || !done_write(partial, total, dir, name, to)) {  // (the copy it makes now, should this one be cut short too)
+    free(job);
+    return;
+  }
+  snprintf(job->from, sizeof(job->from), "%s", partial);
+  snprintf(job->to, sizeof(job->to), "%s", to);
+  snprintf(job->note, sizeof(job->note), "%s", note);
+  if(pthread_create(&thread, 0, move_thread, job)) {
+    free(job);
+    return;
+  }
+  pthread_detach(thread);
+  POC_LOG("downloads: %s, left by a session before, is copied into %s", name, dir);
+}
+
+// The notes of a folder of partial files (once a session: a copy it starts goes on).
+static void
+done_scan_in(const char* where) {
+  char notes[8][720];
+  int count = 0;
+  DIR* dir = opendir(where);
+
+  if(!dir) {
+    return;
+  }
+  for(struct dirent* e; (e = readdir(dir));) {
+    const size_t n = strlen(e->d_name);
+    if(n > 9 && !strcmp(e->d_name + n - 9, ".done.new")) {  // a note never finished: its file goes as before
+      char path[720];
+      snprintf(path, sizeof(path), "%s/%s", where, e->d_name);
+      unlink(path);
+    } else if(n > 5 && !strcmp(e->d_name + n - 5, DONE_SUFFIX) && count < 8) {
+      snprintf(notes[count++], sizeof(notes[0]), "%s/%s", where, e->d_name);
+    }
+  }
+  closedir(dir);
+  for(int i = 0; i < count; i++) {
+    done_finish(notes[i]);
+  }
+}
+
 // What was left in PARTIAL_DIR by a run that ended in the middle; and (RN, 2026-11-12) in the hidden folders
 // of the downloads' own folders (download_destination()), with the file of a download in several parts (multi_*).
 static int
@@ -8594,6 +8802,9 @@ partial_clean_in(const char* where) {
         continue;
       }
 #endif
+      if(done_noted(path)) {  // a download all in, whose move into its folder is not done (done_finish())
+        continue;
+      }
       removed += !unlink(path);
     }
   }
@@ -8603,15 +8814,24 @@ partial_clean_in(const char* where) {
 
 static void
 partial_clean(void) {
+  static bool notes_read;  // (once: a copy done_finish() starts goes on through the session)
+  const bool notes = !notes_read;
+  notes_read = true;
 #ifdef APP_RN
   multi_kept_scan();
 #endif
+  if(notes) {
+    done_scan_in(PARTIAL_DIR);
+  }
   int removed = partial_clean_in(PARTIAL_DIR);
 #ifdef APP_RN
   const char* const dirs[] = {settings.downloads_dir, settings.pkg_dir, settings.media_dir};
   for(const char* dir : dirs) {
     char near[600];
     snprintf(near, sizeof(near), "%s/" PARTIAL_NEAR, dir);
+    if(notes) {
+      done_scan_in(near);
+    }
     removed += partial_clean_in(near);
     rmdir(near);
   }
@@ -12493,6 +12713,7 @@ stop(void* fast) {
     return;
   }
   stopped = true;
+  done_keep_all();  // the ones all in but not in their folders yet: kept, and moved by the next session
 #ifdef APP_RN
   multi_keep_all();
   bgdl_hand_over();  // the ones running go on in the background
@@ -12933,6 +13154,7 @@ alone_main(void*) {  // main thread
   exit_note(stopped ? "main thread: a quit was under way already: _exit" : "main thread: keeping the downloads' maps");
   if(!stopped) {
     stopped = true;
+    done_keep_all();
     multi_keep_all();
     bgdl_hand_over();
     exit_note("main thread: the downloads running are handed over to bgdl, if any");

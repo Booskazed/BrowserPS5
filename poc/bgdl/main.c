@@ -547,6 +547,28 @@ job_leave(job_t* j, int what, const char* why) {
 }
 
 
+// rename(), and when the two are on two mounts of one disk (/data is /user/data through a mount of its own:
+// EXDEV), the same with both under /user, as the browser's rename_same_disk() does. Otherwise errno is EXDEV.
+static int
+rename_same_disk(const char* from, const char* to) {
+  char a[1200], b[1200];
+
+  if(!rename(from, to)) {
+    return 0;
+  }
+  if(errno != EXDEV) {
+    return -1;
+  }
+  snprintf(a, sizeof(a), "%s%s", strncmp(from, "/data/", 6) ? "" : "/user", from);
+  snprintf(b, sizeof(b), "%s%s", strncmp(to, "/data/", 6) ? "" : "/user", to);
+  if((strcmp(a, from) || strcmp(b, to)) && !rename(a, b)) {
+    return 0;
+  }
+  errno = EXDEV;
+  return -1;
+}
+
+
 // Every part is in: the file goes to its folder, as the browser's download_move() puts it.
 static void
 job_finish(job_t* j) {
@@ -574,7 +596,7 @@ job_finish(job_t* j) {
     return;
   }
   mkdirs(m->dir);
-  if(!bg_unique_path(m->dir, m->name, to, sizeof(to), taken) || rename(m->file, to)) {
+  if(!bg_unique_path(m->dir, m->name, to, sizeof(to), taken) || rename_same_disk(m->file, to)) {
     const int err = errno;
     j->state = J_LEFT;
     save_map(j);  // (with nothing missing: the browser moves it, copying it to another drive if it has to)
