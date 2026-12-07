@@ -7,8 +7,9 @@
 # (at your option) any later version.
 #
 # CI: extract.c (poc/browser/extract_test, built for the PC with its libarchive) against archives made here with
-# the usual tools: tar (gz, xz, zst), 7z in one piece and in volumes (.7z.001), a zip cut by 7z (.zip.001), a zip
-# in volumes (zip -s: .z01 ... .zip), RAR 5 (.part1.rar) and RAR 4 (.rar, .r00) in volumes when "rar" is there.
+# the usual tools: tar (gz, xz, zst), 7z in one piece and in volumes (.7z.001), a zip cut in pieces (.zip.001), a
+# zip in volumes (zip -s: .z01 ... .zip), RAR 5 (.part1.rar) and RAR 4 (.rar, .r00) in volumes when "rar" makes
+# them. Every tree has a name with "é", "ü" and "名" in it.
 # Each must come out byte for byte; a set with a volume missing, a drive too small and names that would leave
 # the folder must not.
 #
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 
 failures = 0
 
@@ -74,7 +76,8 @@ def same_tree(files, dest):
     for name, data in files.items():
         path = os.path.join(dest, name)
         if not os.path.isfile(path):
-            return "missing " + name
+            there = sorted(os.path.relpath(os.path.join(d, f), dest) for d, _, fs in os.walk(dest) for f in fs)
+            return "missing %r, there: %r" % (name, there)
         with open(path, "rb") as f:
             if f.read() != data:
                 return "different " + name
@@ -126,9 +129,6 @@ def main():
         volumes = sorted(os.listdir(os.path.join(work, "v7")))
         check(len(volumes) >= 3 and volumes[0] == "set.7z.001", "7z in volumes made (%s)" % volumes[:4])
         case("7z.001", files, os.path.join(work, "v7", "set.7z.001"), work)
-        os.makedirs(os.path.join(work, "vz"))
-        run("7z", "a", "-bd", "-tzip", "-mx=1", "-v3m", os.path.join(work, "vz", "set.zip"), *entries)
-        case("zip.001", files, os.path.join(work, "vz", "set.zip.001"), work)
         os.chdir(old)
         # a volume missing: told, nothing written
         os.makedirs(os.path.join(work, "gap"))
@@ -143,6 +143,21 @@ def main():
         check(numbers is not None and numbers[0] == -3, "no room: UNZIP_ERR_SPACE (%s)" % (numbers,))
     else:
         print("SKIPPED: 7z")
+
+    # a zip cut in pieces as files are on the web (name.zip.001, .002...: the bytes of one zip, in order)
+    one_zip = os.path.join(work, "whole.zip")
+    with zipfile.ZipFile(one_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+        for d, _, fs in os.walk(src):
+            for f in fs:
+                full = os.path.join(d, f)
+                z.write(full, os.path.relpath(full, src))
+    os.makedirs(os.path.join(work, "vz"))
+    with open(one_zip, "rb") as f:
+        for i, piece in enumerate(iter(lambda: f.read(3 << 20), b""), 1):
+            with open(os.path.join(work, "vz", "set.zip.%03d" % i), "wb") as out:
+                out.write(piece)
+    check(len(os.listdir(os.path.join(work, "vz"))) >= 3, "zip in pieces made")
+    case("zip.001", files, os.path.join(work, "vz", "set.zip.001"), work)
 
     if have["zip"]:
         os.makedirs(os.path.join(work, "zs"))
@@ -168,8 +183,10 @@ def main():
         check("game.part1.rar" in made, "RAR 5 in volumes made (%s)" % made[:3])
         case("rar5 part1", files, os.path.join(work, "r5", "game.part1.rar"), work)
         made = sorted(os.listdir(os.path.join(work, "r4")))
-        check("old.rar" in made and "old.r00" in made, "RAR 4 in volumes made (%s)" % made[:3])
-        case("rar4 .r00", files, os.path.join(work, "r4", "old.rar"), work)
+        if "old.rar" in made and "old.r00" in made:
+            case("rar4 .r00", files, os.path.join(work, "r4", "old.rar"), work)
+        else:  # RAR 7 makes no RAR 4 any more (-ma4)
+            print("SKIPPED: RAR 4 (this rar makes none: %s)" % made[:3])
     else:
         print("SKIPPED: rar (not installed)")
 

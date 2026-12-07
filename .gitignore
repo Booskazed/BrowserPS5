@@ -6,3 +6,4 @@ build*/
 *.zip
 poc/browser/*_test
 poc/browser/bgdl_host
+poc/browser/*libarchive-utf8.a

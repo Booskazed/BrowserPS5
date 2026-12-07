@@ -74,6 +74,12 @@ names(void) {
   check(volumes("/d/x y.7z.001", sevens) == 2 && !strcmp(vols[1], "/d/x y.7z.002"), ".7z.001, .7z.002");
   static const char* const zips[] = {"/d/Z.z01", "/d/Z.z02", "/d/Z.zip", 0};
   check(volumes("/d/Z.zip", zips) == 3 && !strcmp(vols[0], "/d/Z.z01") && !strcmp(vols[2], "/d/Z.zip"), ".z01, .z02, then .zip");
+  static const char* const sevens_gap[] = {"/d/s.7z.001", "/d/s.7z.003", "/d/s.7z.004", 0};
+  check(volumes("/d/s.7z.001", sevens_gap) == -1 && !strcmp(missing, "/d/s.7z.002"), "a .002 missing, .003 there: its name");
+  static const char* const old_gap[] = {"/d/G.rar", "/d/G.r00", "/d/G.r02", 0};
+  check(volumes("/d/G.rar", old_gap) == -1 && !strcmp(missing, "/d/G.r01"), "a .r01 missing, .r02 there: its name");
+  static const char* const zips_gap[] = {"/d/Z.z01", "/d/Z.z03", "/d/Z.zip", 0};
+  check(volumes("/d/Z.zip", zips_gap) == -1 && !strcmp(missing, "/d/Z.z02"), "a .z02 missing, .z03 there: its name");
   static const char* const one[] = {"/d/one.7z", 0};
   check(volumes("/d/one.7z", one) == 1 && !strcmp(vols[0], "/d/one.7z"), "one piece");
   check(volumes("/d/one.rar", one) == 1, "a .rar alone");

@@ -422,12 +422,26 @@ unzip.o: unzip.c unzip.h
 # against archives ci/extract-test.py makes.
 extract.o: extract.c extract.h unzip.h
 	$(CC) $(CFLAGS) -I$(HB)/include -c -o $@ extract.c
-UI_ARCHIVE_LIBS := $(HB)/lib/libarchive.a $(wildcard $(HB)/lib/libxml2.a) $(wildcard $(HB)/lib/libexpat.a) \
+# The names inside an archive come out as UTF-8 whatever the locale (none on the console: ASCII, and a name
+# with an "é" was skipped): the libarchive that is linked is a copy whose calls for the locale's charset go to
+# extract.c's extract_nl_langinfo() and extract_locale_charset(). On the PC as on the console (a static copy
+# of the PC's libarchive for extract_test), so the CI checks the very way the console's names are made.
+ARCHIVE_OBJCOPY ?= objcopy
+ARCHIVE_UTF8_SYMS := --redefine-sym nl_langinfo=extract_nl_langinfo --redefine-sym locale_charset=extract_locale_charset
+libarchive-utf8.a: $(HB)/lib/libarchive.a
+	$(ARCHIVE_OBJCOPY) $(ARCHIVE_UTF8_SYMS) $< $@
+	nm $@ 2>/dev/null | grep -E ' U (extract_nl_langinfo|extract_locale_charset)$$' | sort -u || echo "libarchive asks for no charset"
+UI_ARCHIVE_LIBS := libarchive-utf8.a $(wildcard $(HB)/lib/libxml2.a) $(wildcard $(HB)/lib/libexpat.a) \
                    $(wildcard $(HB)/lib/liblzma.a) $(wildcard $(HB)/lib/libbz2.a) $(wildcard $(HB)/lib/liblz4.a) \
                    $(wildcard $(HB)/lib/libb2.a) $(wildcard $(HB)/lib/libiconv.a)
-extract_test: extract_test.c extract.c extract.h unzip.c unzip.h ../../ci/extract-test.py
+HOST_ARCHIVE_A ?= /usr/lib/x86_64-linux-gnu/libarchive.a
+host-libarchive-utf8.a: $(HOST_ARCHIVE_A)
+	objcopy $(ARCHIVE_UTF8_SYMS) $< $@
+	nm $@ 2>/dev/null | grep -E ' U (extract_nl_langinfo|extract_locale_charset)$$' | sort -u || echo "libarchive asks for no charset"
+extract_test: extract_test.c extract.c extract.h unzip.c unzip.h host-libarchive-utf8.a ../../ci/extract-test.py
 	gcc -std=gnu11 -g -O1 -Wall -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ \
-	    extract_test.c extract.c unzip.c -larchive -lz -lpthread
+	    extract_test.c extract.c unzip.c host-libarchive-utf8.a $$(pkg-config --static --libs libarchive | sed 's/-larchive//') \
+	    -lz -lpthread
 	./extract_test names
 	python3 ../../ci/extract-test.py ./extract_test
 
@@ -545,7 +559,7 @@ ifdef AWAY_HIDE
     UI_FLAGS += -DAWAY_HIDE
 endif
 
-$(TITLE)/browser_ui.elf: main.cpp $(UI_OBJS) address.h overlay.h settings.h dl_rate.h unzip.h files.h session.h phone.h system.h side_card.h torrent.h torbox.h logins.h cursors_win.h $(HELLO)/display.h $(HELLO)/ime.h \
+$(TITLE)/browser_ui.elf: main.cpp $(UI_OBJS) libarchive-utf8.a address.h overlay.h settings.h dl_rate.h unzip.h files.h session.h phone.h system.h side_card.h torrent.h torbox.h logins.h cursors_win.h $(HELLO)/display.h $(HELLO)/ime.h \
                          $(HELLO)/input.h $(HELLO)/shot.h $(COMMON)/poc_log.h \
                          ../webkit/gpu/bps5_layer.h $(TITLE)/remote.h $(TITLE)/link.h
 	@test -n "$(WEBKIT_LIB)" || { echo "libWebKit not found in $(WEBKIT_BUILD)/lib"; exit 1; }
@@ -595,6 +609,6 @@ test: address.c address.h address_test.c dl_rate.c dl_rate.h dl_rate_test.c unzi
 
 clean:
 	rm -f *.elf *.o address_test dl_rate_test unzip_test files_test session_test settings_test phone_test system_test overlay_test cur2c cursors_win.h *.built.html \
-	    $(TITLE)/*.elf $(TITLE)/*.o
+	    extract_test bgmap_test bgdl_host libarchive-utf8.a host-libarchive-utf8.a $(TITLE)/*.elf $(TITLE)/*.o
 
 .PHONY: all clean test

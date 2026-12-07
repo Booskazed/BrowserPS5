@@ -45,6 +45,11 @@ void extract_folder_name(const char* name, char* out, size_t size);
 int extract_archive(const char* path, const char* dest_dir, long long free_bytes, unzip_progress_fn progress,
                     void* ctx, unzip_result_t* result);
 
+/* What libarchive's copy that is linked (Makefile: ARCHIVE_UTF8_SYMS) asks in place of nl_langinfo() and
+ * locale_charset(): the charset of "the current locale", into which it turns an entry's name. UTF-8, always. */
+const char* extract_nl_langinfo(int item);
+const char* extract_locale_charset(void);
+
 #ifdef __cplusplus
 }
 #endif

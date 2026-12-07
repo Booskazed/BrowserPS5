@@ -107,8 +107,40 @@ extract_kind(const char* name) {
   return ends_ci(base, n, ".zip") ? EXTRACT_ZIP : EXTRACT_NO;
 }
 
+// libarchive turns an entry's name into the charset of "the current locale", which it asks nl_langinfo(CODESET)
+// (or libcharset's locale_charset()) for. No locale is ever set in the browser: that is ASCII, and the name of a
+// 7z (UTF-16) or a zip (UTF-8) with an "é" in it came out with a "?" and was skipped (seen on the PC, the CI's
+// first run). The copy of libarchive that is linked asks these instead (Makefile: ARCHIVE_UTF8_SYMS): names
+// come as UTF-8, which the console's drives take. Nothing else in the browser is changed.
+const char*
+extract_nl_langinfo(int item) {
+  (void)item;  // (libarchive asks only for CODESET)
+  return "UTF-8";
+}
+
+const char*
+extract_locale_charset(void) {
+  return "UTF-8";
+}
+
+// After the last volume found (number last, of first..), one further on: a volume is missing in the middle
+// (part 2 failed, 3 and 4 are there), not the end of the set. A few past it are looked at.
+#define EXTRACT_GAP_LOOK 16
+static int
+volume_after(const char* prefix, size_t prefix_n, size_t width, const char* suffix, int last, int (*exists)(const char*)) {
+  char path[EXTRACT_PATH_MAX];
+
+  for(int i = last + 2; i <= last + 1 + EXTRACT_GAP_LOOK && i < 1000; i++) {
+    const int w = snprintf(path, sizeof(path), "%.*s%0*d%s", (int)prefix_n, prefix, (int)width, i, suffix);
+    if(w > 0 && (size_t)w < sizeof(path) && exists(path)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 // The paths "<prefix><N, width digits><suffix>" from 1 while they are there; their count. The one numbered
-// wanted must be among them (otherwise -1, and the first missing in missing).
+// wanted must be among them, and none further on (otherwise -1, and the first missing in missing).
 static int
 numbered_set(const char* prefix, size_t prefix_n, size_t width, const char* suffix, long wanted,
              char (*out)[EXTRACT_PATH_MAX], int most, int (*exists)(const char*), char* missing, size_t missing_size) {
@@ -122,7 +154,7 @@ numbered_set(const char* prefix, size_t prefix_n, size_t width, const char* suff
     }
     memcpy(out[count++], path, (size_t)w + 1);
   }
-  if(!count || wanted > count) {
+  if(!count || wanted > count || volume_after(prefix, prefix_n, width, suffix, count, exists)) {
     snprintf(missing, missing_size, "%.*s%0*d%s", (int)prefix_n, prefix, (int)width, count + 1, suffix);
     return -1;
   }
@@ -165,6 +197,14 @@ extract_volumes(const char* path, char (*out)[EXTRACT_PATH_MAX], int most, int (
       for(int i = zip ? 1 : 0; i < 100 && count < most; i++) {
         snprintf(other, sizeof(other), "%.*s.%c%02d", (int)(all - 4), path, first, i);
         if(!exists(other)) {
+          char after[EXTRACT_PATH_MAX];
+          for(int k = i + 1; k < 100 && k <= i + EXTRACT_GAP_LOOK; k++) {  // a volume missing in the middle
+            snprintf(after, sizeof(after), "%.*s.%c%02d", (int)(all - 4), path, first, k);
+            if(exists(after)) {
+              snprintf(missing, missing_size, "%s", other);
+              return -1;
+            }
+          }
           break;
         }
         snprintf(out[count++], EXTRACT_PATH_MAX, "%s", other);
