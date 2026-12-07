@@ -30,8 +30,12 @@ along with this program; see the file COPYING. If not, see
 //   - a download all in goes to its folder, as the browser's own would (unique name, its hidden folder removed),
 //     and the screen says so; one it cannot finish (the server refuses it without the browser's cookies, the
 //     drive is gone) is left to the browser with its map, and the screen says that too;
-//   - "stop" from the browser (it opens again): the bytes held are written, every map too, "stopped N", and it
-//     leaves; the browser goes on from there.
+//   - "held" from the browser (it opens again): the downloads still running stay here (the browser downloading
+//     them itself, in the tab shown, starved its screen and went at a quarter of the speed), the browser leaves
+//     their files alone, and the screen says they go on; when it leaves again with downloads of its own, the new
+//     bgdl takes these over too (take_over());
+//   - "stop" (a bgdl with nothing running, or one before "held"): the bytes held are written, every map too,
+//     "stopped N", and it leaves; the browser goes on from there.
 // It sleeps in poll() between events (no spinning: payload threads are FIFO), below the other threads.
 
 #define POC_NAME "bgdl"
@@ -79,7 +83,7 @@ along with this program; see the file COPYING. If not, see
 #define HARD_MOST  3              // refusals in a row (403, no ranges...) with no byte between: left to the browser
 
 enum { J_RUN, J_DONE, J_LEFT };
-enum { T_START, T_DONE, T_KEPT, T_LEFT, T_DISK, T_COUNT };
+enum { T_START, T_DONE, T_KEPT, T_LEFT, T_DISK, T_STILL, T_COUNT };
 
 typedef struct job {
   bg_map_t map;
@@ -164,22 +168,26 @@ static const char* const texts[4][T_COUNT] = {
    "Download complete: %s",
    "Download complete: %s (open BrowserPS5 to put it in its folder)",
    "%s: goes on when BrowserPS5 is opened",
-   "%s: paused, the drive could not be written"},
+   "%s: paused, the drive could not be written",
+   "%s: still downloading in the background (%d %%)"},
   {"BrowserPS5 : %d téléchargement(s) continue(nt) en arrière-plan",
    "Téléchargement terminé : %s",
    "Téléchargement terminé : %s (ouvre BrowserPS5 pour le ranger)",
    "%s : reprendra à l'ouverture de BrowserPS5",
-   "%s : en pause, impossible d'écrire sur le disque"},
+   "%s : en pause, impossible d'écrire sur le disque",
+   "%s : toujours en téléchargement en arrière-plan (%d %%)"},
   {"BrowserPS5: %d transferência(s) a continuar em segundo plano",
    "Transferência concluída: %s",
    "Transferência concluída: %s (abre o BrowserPS5 para a guardar na pasta)",
    "%s: continua quando abrires o BrowserPS5",
-   "%s: em pausa, não foi possível escrever no disco"},
+   "%s: em pausa, não foi possível escrever no disco",
+   "%s: continua a transferir em segundo plano (%d %%)"},
   {"BrowserPS5: %d descarga(s) siguen en segundo plano",
    "Descarga completada: %s",
    "Descarga completada: %s (abre BrowserPS5 para guardarla en su carpeta)",
    "%s: seguirá al abrir BrowserPS5",
-   "%s: en pausa, no se pudo escribir en el disco"},
+   "%s: en pausa, no se pudo escribir en el disco",
+   "%s: sigue descargándose en segundo plano (%d %%)"},
 };
 
 static void
@@ -733,7 +741,7 @@ leave(int code) {
 }
 
 
-// One line from whoever connected to BGDL_PORT: "stop" or "status".
+// One line from whoever connected to BGDL_PORT: "stop", "held" or "status".
 static void
 control(void) {
   const int s = accept(listen_fd, 0, 0);
@@ -761,6 +769,34 @@ control(void) {
     close(s);
     leave(0);
   }
+  // The browser opens and leaves the running downloads to bgdl (bgdl.h): their maps and files, then "end"; the
+  // screen says they go on. Nothing changes here.
+  if(!strcmp(line, "held")) {
+    static char text[JOBS * (sizeof(jobs[0].path) + sizeof(jobs[0].map.file) + 8) + 8];
+    size_t at = 0;
+    int held = 0;
+    for(int i = 0; i < job_count; i++) {
+      const job_t* j = &jobs[i];
+      if(j->state == J_RUN) {
+        at += (size_t)snprintf(text + at, sizeof(text) - at, "job %s\t%s\n", j->path, j->map.file);
+        held++;
+      }
+    }
+    at += (size_t)snprintf(text + at, sizeof(text) - at, "end\n");
+    if(send(s, text, at, 0) != (ssize_t)at) {
+      say("the answer to \"held\" did not go");
+    }
+    close(s);
+    say("\"held\": the browser is open and leaves %d download(s) here", held);
+    for(int i = 0; i < job_count; i++) {
+      const job_t* j = &jobs[i];
+      if(j->state == J_RUN) {
+        const long long have = j->map.total - bg_map_missing(&j->map);
+        tell(T_STILL, j->map.name, j->map.total > 0 ? (int)(100 * have / j->map.total) : 0);
+      }
+    }
+    return;
+  }
   if(!strcmp(line, "status")) {
     char text[2048];
     size_t at = 0;
@@ -786,11 +822,14 @@ alive(int pid) {
 
 // The one bgdl: its port, taken for as long as it runs (one still leaving has it for a moment: tried again).
 static int
-take_port(void) {
+take_port(int tries) {
   struct sockaddr_in at;
   const int yes = 1;
 
-  for(int tries = 0; tries < 50; tries++) {
+  for(int i = 0; i < tries; i++) {
+    if(i) {
+      usleep(LOOK_MS * 1000);
+    }
     listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if(listen_fd < 0) {
       return 0;
@@ -806,9 +845,47 @@ take_port(void) {
     }
     close(listen_fd);
     listen_fd = -1;
-    usleep(LOOK_MS * 1000);
   }
   return 0;
+}
+
+
+// A request is used only while fresh: the browser wrote it as it left.
+static int
+ask_fresh(const struct stat* st) {
+  const time_t now = time(0);
+  return now - st->st_mtime < BGDL_FRESH_S && st->st_mtime - now < 5;
+}
+
+
+// The port is taken, and the browser has just left with a fresh request: it left a bgdl running while it was open
+// (main.cpp, bgdl_take_back(): "held"), and that one's downloads are in the request too, with the browser's own.
+// It gives them back first ("stop": every map written), as it would to the browser, and leaves.
+static void
+take_over(void) {
+  struct sockaddr_in to;
+  struct timeval wait = {BGDL_STOP_MS / 1000, 0};
+  char answer[64] = {0};
+  size_t n = 0;
+  const int s = socket(AF_INET, SOCK_STREAM, 0);
+
+  if(s < 0) {
+    return;
+  }
+  memset(&to, 0, sizeof(to));
+  to.sin_family = AF_INET;
+  to.sin_port = htons((unsigned short)port);
+  to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
+  setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait));
+  if(!connect(s, (struct sockaddr*)&to, sizeof(to)) && send(s, "stop\n", 5, 0) == 5) {
+    for(ssize_t r; n < sizeof(answer) - 1 && (r = recv(s, answer + n, sizeof(answer) - 1 - n, 0)) > 0;) {
+      n += (size_t)r;
+    }
+  }
+  close(s);
+  answer[strcspn(answer, "\r\n")] = 0;
+  say("a bgdl before was running, and the browser handed over again: it answered %s", answer[0] ? answer : "NOTHING");
 }
 
 
@@ -868,8 +945,7 @@ read_ask(int* ui, int* launcher) {
     say("no request (%s): nothing to do", path);
     return 0;
   }
-  const time_t now = time(0);
-  const int fresh = now - st.st_mtime < BGDL_FRESH_S && st.st_mtime - now < 5;
+  const int fresh = ask_fresh(&st);
   char* text = read_text(path, 64 << 10);
   unlink(path);
   if(!text || !fresh) {
@@ -983,7 +1059,12 @@ main(void) {
   }
 #endif
   say("bgdl %s, pid %d", __DATE__, (int)getpid());
-  if(!take_port()) {
+  struct stat st;
+  snprintf(path, sizeof(path), "%s/" BGDL_ASK_NAME, data_dir);
+  if(!take_port(1) && !stat(path, &st) && ask_fresh(&st)) {
+    take_over();
+  }
+  if(listen_fd < 0 && !take_port(50)) {
     say("port %d is taken (another bgdl?): nothing done", port);
     return 1;
   }

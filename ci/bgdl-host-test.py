@@ -291,6 +291,49 @@ def main():
     p.wait(10)
     server.mode = "ok"
 
+    # 9. The browser opens while bgdl runs (seen on the console on 2026-12-07: taken back, the download went at a
+    #    quarter of the speed and the screen nearly stopped): "held" names what bgdl goes on with, and it goes on.
+    #    The browser leaves again with downloads of its own (a fresh request, this one in it too): the new bgdl
+    #    tells the one running "stop", takes its port and ends the download.
+    server.mode = "slow"
+    c = Case(server, [(2 * MiB, SIZE)])
+    c.ask()
+    p = c.start()
+    for _ in range(100):
+        if "go on" in c.log():
+            break
+        time.sleep(0.1)
+    time.sleep(1.5)
+    answer = b""
+    with socket.create_connection(("127.0.0.1", c.port), timeout=10) as s:
+        s.sendall(b"held\n")
+        while True:
+            got = s.recv(4096)
+            if not got:
+                break
+            answer += got
+    check(answer == ("job %s\t%s\nend\n" % (c.map, c.file)).encode(), "9: \"held\" names its map and its file (%r)" % answer)
+    time.sleep(1.0)
+    check(p.poll() is None, "9: bgdl goes on after \"held\"")
+    check("toujours en téléchargement" in c.log(), "9: the screen says it goes on, in the browser's language")
+    c.ask()
+    q = c.start()
+    try:
+        old = p.wait(20)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        old = None
+    check(old == 0, "9: the bgdl before leaves when the new one takes over (%s)" % old)
+    server.mode = "ok"
+    try:
+        code = q.wait(60)
+    except subprocess.TimeoutExpired:
+        q.kill()
+        code = None
+    final = os.path.join(c.dest, NAME)
+    check(code == 0 and os.path.exists(final) and c.file_bytes(final) == DATA, "9: the new bgdl ends it, byte for byte (%s)" % code)
+    check("a bgdl before was running" in c.log(), "9: the new bgdl says it took over")
+
     server.shutdown()
     print("bgdl-host-test: %s" % ("all passed" if not failures else "%d FAILED" % failures))
     sys.exit(1 if failures else 0)

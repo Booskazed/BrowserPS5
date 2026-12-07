@@ -4,7 +4,7 @@
    browser and bgdl share. */
 #pragma once
 
-#define BGDL_PORT      9057  // bgdl's own, on 127.0.0.1: "stop" (the browser takes its downloads back), "status"
+#define BGDL_PORT      9057  // bgdl's own, on 127.0.0.1: "held", "stop" (the browser takes its downloads back), "status"
 #define BGDL_DATA_DIR  "/user/homebrew/browserps5-rn/data"  // the browser's DATA_DIR (RN)
 #define BGDL_ASK_NAME  "bgdl-ask.txt"             // what the browser hands over (below)
 #define BGDL_LOG_NAME  "bgdl-log.txt"             // what bgdl did (the one before: .1)
@@ -25,3 +25,7 @@
 //   end
 // bgdl answers "stopped <maps written>\n" to "stop\n" once every map says what its file has (with "bg 1": the
 // browser goes on with them by itself), and leaves.
+// To "held\n" (the browser opens) it answers "job <map>\t<its file>\n" for each download it is still running,
+// then "end\n", and goes on with them: the browser leaves those alone. A bgdl that finds its port taken and a fresh
+// request (the browser left again with downloads of its own, and the held ones in the request too) tells the one
+// running "stop" first, then takes the port.

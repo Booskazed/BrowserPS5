@@ -7459,6 +7459,27 @@ multi_map_load(const char* map, download_t* d, multi_t* m) {
   return true;
 }
 
+// The downloads a bgdl still running goes on with while the browser is open (2026-12-07, bgdl_take_back(): taken
+// back, the browser downloaded them in the tab shown, at a quarter of bgdl's speed, and its screen starved). Their
+// maps (and the ".tmp" bgdl writes first) and their files are bgdl's: not read, not removed.
+static struct {
+  char map[700];
+  char file[700];
+} bgdl_held[4];
+static int bgdl_held_count;
+
+static bool
+bgdl_holds(const char* path) {
+  for(int i = 0; i < bgdl_held_count; i++) {
+    const size_t n = strlen(bgdl_held[i].map);
+    if(!strcmp(path, bgdl_held[i].file)
+       || (!strncmp(path, bgdl_held[i].map, n) && (!path[n] || !strcmp(path + n, ".tmp") || !strcmp(path + n, ".now")))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // At the start (partial_clean()): the downloads a session before left unfinished, each with its map and its
 // file, are lines of the list ("Interrompida"); their files are the ones partial_clean_in() leaves.
 static char multi_kept_files[4][640];
@@ -7489,6 +7510,9 @@ multi_kept_scan(void) {
     struct stat st;
     download_t* d = 0;
     snprintf(map, sizeof(map), PARTIAL_DIR "/%s", e->d_name);
+    if(bgdl_holds(map)) {  // (bgdl goes on with it)
+      continue;
+    }
     if(n > 8 && (!strcmp(e->d_name + n - 8, ".map.tmp") || !strcmp(e->d_name + n - 8, ".map.now"))) {
       unlink(map);
       continue;
@@ -8798,7 +8822,7 @@ partial_clean_in(const char* where) {
       char path[700];
       snprintf(path, sizeof(path), "%s/%s", where, e->d_name);
 #ifdef APP_RN
-      if(multi_kept_file(path)) {  // an unfinished download's, to go on with (multi_kept_scan())
+      if(multi_kept_file(path) || bgdl_holds(path)) {  // an unfinished download's, to go on with (multi_kept_scan()), or bgdl's
         continue;
       }
 #endif
@@ -10161,8 +10185,9 @@ game_play(const char* id) {
 // Background downloads (2026-12-07; ../bgdl/main.c says how). The browser leaves as soon as the home screen is
 // over it (title.cpp), and the downloads stopped with it. Now the ones in parts that are running as it leaves
 // (their maps just written: multi_keep_all()) are handed to bgdl.elf, sent to the payload loader as play_after.elf
-// is, and go on without the browser; it takes them back when it opens (bgdl_take_back(), before partial_clean())
-// and goes on with them by itself (multi_tick(): bgdl's maps say "bg"). BGDL_OFF there: nothing is handed over.
+// is, and go on without the browser. When it opens, the ones bgdl is still running stay with bgdl (bgdl_take_back(),
+// before partial_clean()); the others it takes back and goes on with by itself (multi_tick(): bgdl's maps say
+// "bg"). BGDL_OFF there: nothing is handed over.
 #include "../bgdl/bgdl.h"
 
 extern "C" const char bgdl_elf[], bgdl_elf_end[];
@@ -10193,7 +10218,19 @@ bgdl_hand_over(void) {
     }
   }
   if(!maps) {
+    if(bgdl_held_count) {
+      POC_LOG("downloads: none of the browser's own running: bgdl goes on with its %d", bgdl_held_count);
+    }
     return;
+  }
+  // A bgdl the browser left its downloads to while it was open (bgdl_take_back()): the new one tells it "stop" and
+  // goes on with those too (../bgdl/main.c, take_over()). A map gone is one it finished.
+  int held = 0;
+  for(int i = 0; i < bgdl_held_count; i++) {
+    if(!stat(bgdl_held[i].map, &st) && n + 800 < sizeof(ask)) {
+      n += (size_t)snprintf(ask + n, sizeof(ask) - n, "map %s\n", bgdl_held[i].map);
+      held++;
+    }
   }
   char head[700];
   snprintf(head, sizeof(head), "bgdl 1\npids %d %d\nlang %s\nagent %s\n", (int)getpid(), (int)getppid(), lang_code(),
@@ -10214,40 +10251,90 @@ bgdl_hand_over(void) {
             "they go on when the browser opens again", maps);
     return;
   }
-  POC_LOG("downloads: %d handed over to bgdl.elf (%zu bytes, with the payload loader): they go on in the background", maps, size);
+  POC_LOG("downloads: %d handed over to bgdl.elf (%zu bytes, with the payload loader), with %d bgdl had: they go on in "
+          "the background", maps, size, held);
 }
 
-// At the start, before partial_clean() reads the maps: a bgdl still running gives its downloads back (every map
-// written) and leaves. A request it has not read yet goes: this browser has them now.
-static void
-bgdl_take_back(void) {
+// One line to a bgdl running, and all it answers (it closes after each one). -1: there is none.
+static int
+bgdl_say(const char* line, char* answer, size_t size) {
   struct sockaddr_in to;
   struct timeval wait = {BGDL_STOP_MS / 1000, 0};
-  char answer[64] = {0};
-  const double from = poc_now_ms();
+  const size_t len = strlen(line);
+  size_t n = 0;
   const int s = socket(AF_INET, SOCK_STREAM, 0);
 
-  if(s >= 0) {
-    memset(&to, 0, sizeof(to));
-    to.sin_family = AF_INET;
-    to.sin_port = htons(BGDL_PORT);
-    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait));
-    if(!connect(s, (struct sockaddr*)&to, sizeof(to))) {
-      size_t n = 0;
-      if(send(s, "stop\n", 5, 0) == 5) {
-        for(ssize_t r; n < sizeof(answer) - 1 && (r = recv(s, answer + n, sizeof(answer) - 1 - n, 0)) > 0;) {
-          n += (size_t)r;
-          if(memchr(answer, '\n', n)) {
-            break;
-          }
+  answer[0] = 0;
+  if(s < 0) {
+    return -1;
+  }
+  memset(&to, 0, sizeof(to));
+  to.sin_family = AF_INET;
+  to.sin_port = htons(BGDL_PORT);
+  to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
+  setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait));
+  if(connect(s, (struct sockaddr*)&to, sizeof(to))) {
+    close(s);
+    return -1;
+  }
+  if(send(s, line, len, 0) == (ssize_t)len) {
+    for(ssize_t r; n < size - 1 && (r = recv(s, answer + n, size - 1 - n, 0)) > 0;) {
+      n += (size_t)r;
+    }
+  }
+  answer[n] = 0;
+  close(s);
+  return (int)n;
+}
+
+// At the start, before partial_clean() reads the maps. A bgdl still running keeps the downloads it is running
+// ("held": seen on the console on 2026-12-07, a 153 GB download taken back went from 110 MB/s in bgdl to 26 MB/s
+// in the tab shown, with the screen nearly stopped); the browser leaves their maps and files alone (bgdl_holds())
+// and hands them over again with its own as it leaves (bgdl_hand_over()). A bgdl with nothing running, or one from
+// before "held" (it answers nothing to it), gives its downloads back ("stop": every map written) and leaves. A
+// request it has not read yet goes: this browser has those downloads now.
+static void
+bgdl_take_back(void) {
+  static char answer[8192];
+  const double from = poc_now_ms();
+
+  bgdl_held_count = 0;
+  const int n = bgdl_say("held\n", answer, sizeof(answer));
+  if(n >= 4 && !strcmp(answer + n - 4, "end\n")) {
+    const size_t in = strlen("job " PARTIAL_DIR "/");
+    for(char* line = answer; *line && bgdl_held_count < 4;) {
+      char* next = strchr(line, '\n');
+      if(!next) {
+        break;
+      }
+      *next = 0;
+      char* tab = strchr(line, '\t');
+      if(tab) {
+        *tab = 0;
+        const char* map = line + 4;
+        const char* file = tab + 1;
+        const size_t mn = strlen(map);
+        if(!strncmp(line, "job " PARTIAL_DIR "/", in) && !strchr(line + in, '/') && mn > 4 && !strcmp(map + mn - 4, ".map")
+           && mn < sizeof(bgdl_held[0].map) && file[0] && strlen(file) < sizeof(bgdl_held[0].file)) {
+          snprintf(bgdl_held[bgdl_held_count].map, sizeof(bgdl_held[0].map), "%s", map);
+          snprintf(bgdl_held[bgdl_held_count].file, sizeof(bgdl_held[0].file), "%s", file);
+          POC_LOG("downloads: bgdl goes on with %s in the background", map);
+          bgdl_held_count++;
         }
       }
-      answer[strcspn(answer, "\r\n")] = 0;
-      POC_LOG("downloads: bgdl was running: %s after %.0f ms", answer[0] ? answer : "NO answer", poc_now_ms() - from);
+      line = next + 1;
     }
-    close(s);
+    if(bgdl_held_count) {
+      POC_LOG("downloads: %d left to bgdl, running (%.0f ms)", bgdl_held_count, poc_now_ms() - from);
+      unlink(BGDL_ASK);
+      return;
+    }
+  }
+  if(n >= 0) {
+    bgdl_say("stop\n", answer, sizeof(answer));
+    answer[strcspn(answer, "\r\n")] = 0;
+    POC_LOG("downloads: bgdl was running: %s after %.0f ms", answer[0] ? answer : "NO answer", poc_now_ms() - from);
   }
   unlink(BGDL_ASK);
 }
