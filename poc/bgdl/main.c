@@ -71,7 +71,7 @@ along with this program; see the file COPYING. If not, see
 #define CONNS      16
 #define HOLD       (2 << 20)      // what a connection holds before it writes: few, large writes (a USB drive's exFAT)
 #define MIN_PIECE  (8LL << 20)    // no part is cut smaller
-#define ALIGN      (1LL << 20)
+#define CUT_ALIGN  (1LL << 20)   // where a part is cut (not ALIGN: <sys/param.h> has one)
 #define SAVE_MS    20000
 #define SAY_MS     60000
 #define WAIT_MS    30000          // for the browser's processes to be gone
@@ -656,7 +656,7 @@ pump(job_t* j) {
   while(j->state == J_RUN && j->active < j->limit && now >= j->hold_ms && !(j->trouble && (j->active || started))) {
     int si = bg_free_seg(&j->map);
     if(si < 0) {
-      si = bg_split(&j->map, MIN_PIECE, ALIGN);
+      si = bg_split(&j->map, MIN_PIECE, CUT_ALIGN);
     }
     if(si < 0) {
       break;
