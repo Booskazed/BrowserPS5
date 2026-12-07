@@ -66,8 +66,8 @@ def extract(archive, dest, free=None):
     if out.returncode:
         print(out.stdout, out.stderr)
         return None, line
-    head, _, entry = line.partition(" | ")
-    return [int(x) for x in head.split()], entry
+    head, _, entry = line.partition("|")
+    return [int(x) for x in head.split()], entry.strip()
 
 
 def same_tree(files, dest):
