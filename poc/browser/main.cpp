@@ -5067,10 +5067,13 @@ move_done(void* arg) {
 }
 
 
-// From another drive (a USB one): a copy a MiB at a time, with a little
-// sleep after each, below the other threads: what is read may come from the
-// cache at once, and a copy that never waited took a core from the
-// WebProcess (memory: no spinning threads).
+// From another drive (a USB one): a copy below the other threads, with a
+// little sleep now and then: what is read may come from the cache at once,
+// and a copy that never waited took a core from the WebProcess (memory: no
+// spinning threads).
+//   2026-12-07: 8 MiB at a time and a rest of 1 ms every 50 ms (it was 1 MiB
+// and 2 ms after each: a fifth of the time at 100 MB/s, more on an SSD), as
+// unzip_progress() does. A buffer that cannot be had: 1 MiB, as before.
 static void*
 move_thread(void* arg) {
   move_job_t* job = (move_job_t*)arg;
@@ -5081,11 +5084,16 @@ move_thread(void* arg) {
     param.sched_priority = 760;  // FIFO: a bigger number is a lower priority
     pthread_setschedparam(pthread_self(), policy, &param);
   }
-  const size_t chunk = 1 << 20;
+  size_t chunk = 8 << 20;
   char* buffer = (char*)malloc(chunk);
+  if(!buffer) {
+    chunk = 1 << 20;
+    buffer = (char*)malloc(chunk);
+  }
   int in = open(job->from, O_RDONLY);
   int out = open(job->to, O_WRONLY | O_CREAT | O_EXCL, 0666);
   bool ok = buffer && in >= 0 && out >= 0;
+  double rested_ms = poc_now_ms();
   while(ok) {
     ssize_t n = read(in, buffer, chunk);
     if(n <= 0) {
@@ -5097,7 +5105,11 @@ move_thread(void* arg) {
       ok = w > 0;
       done += w > 0 ? w : 0;
     }
-    usleep(2000);
+    const double now = poc_now_ms();
+    if(now - rested_ms >= 50) {
+      rested_ms = now;
+      usleep(1000);
+    }
   }
   if(in >= 0) {
     close(in);

@@ -316,6 +316,21 @@ flush(conn_t* c) {
 }
 
 
+// The console gives a TCP socket a receive buffer of 64 KiB, and the window never opens wider than it: one
+// connection then brings 64 KiB per round trip (2.4 MB/s from a server 54 ms away). 512 KiB, the most it gives,
+// asked for before the connect, as the engine's own connections do (webkit/security/CurlContext.cpp.patch).
+static int
+socket_made(void* arg, curl_socket_t socket, curlsocktype purpose) {
+  (void)arg;
+  if(purpose == CURLSOCKTYPE_IPCXN) {
+    int receive = 512 * 1024, send = 256 * 1024;
+    setsockopt(socket, SOL_SOCKET, SO_RCVBUF, &receive, sizeof(receive));
+    setsockopt(socket, SOL_SOCKET, SO_SNDBUF, &send, sizeof(send));
+  }
+  return CURL_SOCKOPT_OK;
+}
+
+
 static size_t
 on_header(char* data, size_t size, size_t count, void* arg) {
   conn_t* c = (conn_t*)arg;
@@ -473,6 +488,8 @@ conn_start(job_t* j, int si) {
   curl_easy_setopt(c->e, CURLOPT_LOW_SPEED_TIME, 60L);
   curl_easy_setopt(c->e, CURLOPT_TCP_KEEPALIVE, 1L);
   curl_easy_setopt(c->e, CURLOPT_BUFFERSIZE, 512L * 1024);
+  curl_easy_setopt(c->e, CURLOPT_SOCKOPTFUNCTION, socket_made);
+  curl_easy_setopt(c->e, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);  // a connection of its own per part
   curl_easy_setopt(c->e, CURLOPT_HEADERFUNCTION, on_header);
   curl_easy_setopt(c->e, CURLOPT_HEADERDATA, c);
   curl_easy_setopt(c->e, CURLOPT_WRITEFUNCTION, on_body);
@@ -952,6 +969,7 @@ main(void) {
     say("libcurl could not start: nothing done");
     leave(1);
   }
+  curl_multi_setopt(multi, CURLMOPT_PIPELINING, (long)CURLPIPE_NOTHING);  // never two parts on one connection
   if(!read_ask(&ui, &launcher)) {
     leave(0);
   }
