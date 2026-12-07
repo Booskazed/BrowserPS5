@@ -35,8 +35,10 @@ extern "C" {
 #endif
 
 // The repository whose releases are the updates ("owner/name"); a fork names its own. Empty: none are looked for.
+// This fork's (2026-12-07): an upstream release installed over it would take away what the fork adds
+// (downloads in the background, archives in volumes); its own releases are its updates.
 #ifndef UPDATE_REPO
-#define UPDATE_REPO "ramalhoboss/BrowserPS5"
+#define UPDATE_REPO "Booskazed/BrowserPS5"
 #endif
 #define UPDATE_FEED  "https://api.github.com/repos/" UPDATE_REPO "/releases?per_page=10"
 #define UPDATE_ASSET "BrowserPS5.elf"

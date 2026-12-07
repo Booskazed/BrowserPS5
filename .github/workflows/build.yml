@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version written by the installer (empty: VERSION + ".<run number>")'
+        description: 'Version written by the installer (empty: VERSION without its "-rcN", then ".<run number>")'
         required: false
 
 env:
@@ -93,9 +93,11 @@ jobs:
 
       - name: The installer (BrowserPS5.elf) with the new browser
         run: |
+          # 1.0.0-rc17 -> 1.0.0.<run>: a version the updater reads (update.h: four numbers at most, and "-rcN"
+          # only at the end), newer than the release it is built on.
           base=$(cat poc/release-rn/VERSION)
           version="${{ github.event.inputs.version }}"
-          [ -n "$version" ] || version="$base.${{ github.run_number }}"
+          [ -n "$version" ] || version="${base%%-rc*}.${{ github.run_number }}"
           W="$RUNNER_TEMP/rel"; mkdir -p "$W" out/release
           python3 ci/repack.py "$RUNNER_TEMP/release/pack.tar" "$W/pack.tar" data/homebrew/PPSA97024/browser.elf=out/browser.elf
           xz -6e -T0 -c "$W/pack.tar" > "$W/pack.tar.xz"
