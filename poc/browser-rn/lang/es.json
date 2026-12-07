@@ -25,6 +25,11 @@
  ],
  "day": "%w, %d de %m",
  "texts": {
+  "A extrair o arquivo": "Extrayendo el archivo",
+  "Este arquivo está estragado ou não é suportado": "Este archivo está dañado o no es compatible",
+  "Não há espaço para extrair este arquivo": "No hay espacio para extraer este archivo",
+  "Não foi possível escrever os ficheiros do arquivo": "No se pudieron escribir los ficheros del archivo",
+  "Não foi possível abrir o arquivo": "No se pudo abrir el archivo",
   "Voltar": "Atrás",
   "Avançar": "Adelante",
   "Recarregar": "Recargar",
@@ -611,6 +616,14 @@
   "Webhook esquecido": "Webhook olvidado"
  },
  "patterns": [
+  [
+   "Um ficheiro do arquivo está estragado: %s",
+   "Un fichero del archivo está dañado: %s"
+  ],
+  [
+   "Falta uma parte do arquivo: %s",
+   "Falta una parte del archivo: %s"
+  ],
   [
    "Extraído para %s; %d ficaram de fora",
    "Extraído en %s; %d se quedaron fuera"

@@ -25,6 +25,11 @@
  ],
  "day": "%w %d %m",
  "texts": {
+  "A extrair o arquivo": "Extraction de l'archive",
+  "Este arquivo está estragado ou não é suportado": "Cette archive est abîmée ou non prise en charge",
+  "Não há espaço para extrair este arquivo": "Pas assez de place pour extraire cette archive",
+  "Não foi possível escrever os ficheiros do arquivo": "Impossible d'écrire les fichiers de l'archive",
+  "Não foi possível abrir o arquivo": "Impossible d'ouvrir l'archive",
   "Voltar": "Retour",
   "Avançar": "Suivant",
   "Recarregar": "Actualiser",
@@ -611,6 +616,14 @@
   "Webhook esquecido": "Webhook oublié"
  },
  "patterns": [
+  [
+   "Um ficheiro do arquivo está estragado: %s",
+   "Un fichier de l'archive est abîmé : %s"
+  ],
+  [
+   "Falta uma parte do arquivo: %s",
+   "Il manque une partie de l'archive : %s"
+  ],
   [
    "Extraído para %s; %d ficaram de fora",
    "Extrait dans %s ; %d laissés de côté"

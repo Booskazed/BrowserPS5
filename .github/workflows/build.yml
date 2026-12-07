@@ -28,14 +28,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential clang-18 lld-18 llvm-18 \
-            python3 xz-utils rsync zlib1g-dev libcurl4-openssl-dev ca-certificates wget
+            python3 xz-utils rsync zlib1g-dev libcurl4-openssl-dev libarchive-dev p7zip-full zip zstd ca-certificates wget
+          sudo apt-get install -y --no-install-recommends rar || echo "rar is not there: the RAR cases are skipped"
 
       - name: PS5 payload SDK with its ports (ps5-payload-dev/pacbrew-repo)
         run: |
           wget -q https://github.com/ps5-payload-dev/pacbrew-repo/releases/latest/download/ps5-payload-dev.tar.gz
           sudo tar xf ps5-payload-dev.tar.gz -C /
           rm ps5-payload-dev.tar.gz
-          ls /opt/ps5-payload-sdk/target/user/homebrew/lib | grep -E '^lib(curl|psl|ssl|crypto|z|lzma|archive|bz2|zstd)\.a$'
+          ls /opt/ps5-payload-sdk/target/user/homebrew/lib | grep -E '^lib(curl|psl|ssl|crypto|z|lzma|archive|bz2|zstd|lz4|xml2|iconv|b2)\.a$'
+          grep -h -E '^(Libs|Requires)' /opt/ps5-payload-sdk/target/user/homebrew/lib/pkgconfig/libarchive.pc || true
 
       - name: The engine and the title of the release
         env:
@@ -63,6 +65,17 @@ jobs:
 
       - name: Background downloads, bgdl (PC, against a local server)
         run: make -C poc/browser bgdl_test
+
+      - name: Archives, extract.c (PC, against archives made here)
+        run: make -C poc/browser extract_test
+
+      - name: Languages (the tables made again from lang/*.json must be the ones in the tree)
+        run: |
+          cd poc/browser-rn/lang
+          python3 make-lang-more.py
+          git diff --exit-code -- ../pages/lang-more.js
+          node lang_more_test.js
+          python3 lang_c_test.py
 
       - name: The browser's own code cut out of main.cpp (PC, sanitizers; poc/browser-rn/tests-host)
         run: bash poc/browser-rn/tests-host/build-and-run.sh 3000 600

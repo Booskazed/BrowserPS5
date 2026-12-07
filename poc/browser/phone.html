@@ -696,7 +696,8 @@ async function downloads() {
     if (d.state == 'running' || d.state == 'waiting') acts.appendChild(dlButton('Cancelar', 'cancel', d));
     if (d.retry) acts.appendChild(dlButton('Voltar a tentar', 'retry', d));
     if (d.state == 'done' && d.kind == 'media') acts.appendChild(dlButton('Abrir na TV', 'open', d));
-    if (d.state == 'done' && /\.zip$/i.test(d.name || '') && d.unzip != 'running') acts.appendChild(dlButton('Extrair', 'unzip', d));
+    if (d.state == 'done' && d.unzip != 'running' && /\.(zip|rar|7z|tar|tgz|txz|tbz2?|tzst|tar\.(gz|xz|bz2|zst)|0{2,}1)$/i.test(d.name || '')
+        && !/\.part0*([2-9]|1\d)\d*\.rar$/i.test(d.name || '')) acts.appendChild(dlButton('Extrair', 'unzip', d));
     if (acts.childNodes.length) row.appendChild(acts);
     list.appendChild(row);
   }

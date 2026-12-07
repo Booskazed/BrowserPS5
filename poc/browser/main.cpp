@@ -213,6 +213,7 @@ bisect_off(char letter) {
 #include "torbox.h"
 #include "logins.h"
 #include "unzip.h"
+#include "extract.h"
 #else
 enum { LINK_SOUND_MOVE, LINK_SOUND_OPEN, LINK_SOUND_CLOSE, LINK_SOUND_SELECT };
 #endif
@@ -7930,16 +7931,24 @@ typedef struct unzip_job {
   char zip[1024];
   char dest[1100];
   long long free_bytes;
+  bool archive;  // 2026-12-07: 7z, RAR, tar, volumes (extract.h), not unzip.c's
   int err;
   unzip_result_t result;
 } unzip_job_t;
 
 static int unzip_running_id;
 
+// 2026-12-07: a rest of 1 ms every 50 ms (it was 2 ms after each MiB: a fifth of the time at 100 MB/s, more on
+// the SSD), still no thread that never sleeps.
 static int
 unzip_progress(void*, long long done, long long total) {
+  static double rested_ms;
+  const double now = poc_now_ms();
   unzip_percent = total > 0 ? (int)(done * 100 / total) : 0;
-  usleep(2000);
+  if(now - rested_ms >= 50) {
+    rested_ms = now;
+    usleep(1000);
+  }
   return 0;
 }
 
@@ -7952,10 +7961,32 @@ unzip_main(void* arg) {
   POC_LOG("unzip %d: %d: %d files, %d folders, %d skipped, %lld of %lld bytes", job->id, job->err,
           job->result.files, job->result.dirs, job->result.skipped, job->result.bytes,
           job->result.total);
-  if(job->err == UNZIP_ERR_OPEN || job->err == UNZIP_ERR_FORMAT || job->err == UNZIP_ERR_SPACE) {
-    rmdir(job->dest);  // nothing was written
+  if(job->err == UNZIP_ERR_OPEN || job->err == UNZIP_ERR_FORMAT || job->err == UNZIP_ERR_SPACE
+     || job->err == UNZIP_ERR_VOLUME || (job->archive && job->err)) {
+    rmdir(job->dest);  // nothing was written (only an empty folder goes)
   }
-  switch(job->err) {
+  if(job->archive && job->err) {  // (the page translates these, as the ZIP's below: lang.js, browser-rn/lang)
+    switch(job->err) {
+    case UNZIP_ERR_VOLUME:
+      snprintf(text, sizeof(text), "Falta uma parte do arquivo: %s", job->result.entry);
+      break;
+    case UNZIP_ERR_FORMAT:
+      snprintf(text, sizeof(text), "Este arquivo está estragado ou não é suportado");
+      break;
+    case UNZIP_ERR_SPACE:
+      snprintf(text, sizeof(text), "Não há espaço para extrair este arquivo");
+      break;
+    case UNZIP_ERR_WRITE:
+      snprintf(text, sizeof(text), "Não foi possível escrever os ficheiros do arquivo");
+      break;
+    case UNZIP_ERR_DATA:
+      snprintf(text, sizeof(text), "Um ficheiro do arquivo está estragado: %s", job->result.entry);
+      break;
+    default:
+      snprintf(text, sizeof(text), "Não foi possível abrir o arquivo");
+      break;
+    }
+  } else switch(job->err) {
   case UNZIP_OK:
     if(job->result.skipped) {
       snprintf(text, sizeof(text), "Extraído para %s; %d ficaram de fora", job->dest,
@@ -8001,7 +8032,8 @@ unzip_thread(void* arg) {
     param.sched_priority = 760;  // FIFO: a bigger number is a lower priority
     pthread_setschedparam(pthread_self(), policy, &param);
   }
-  job->err = unzip_extract(job->zip, job->dest, job->free_bytes, unzip_progress, 0, &job->result);
+  job->err = job->archive ? extract_archive(job->zip, job->dest, job->free_bytes, unzip_progress, 0, &job->result)
+                          : unzip_extract(job->zip, job->dest, job->free_bytes, unzip_progress, 0, &job->result);
   WKRunLoopCallOnMainThread(unzip_main, job);
   return 0;
 }
@@ -8009,8 +8041,8 @@ unzip_thread(void* arg) {
 static void
 download_unzip(download_t* d) {
   struct stat st;
-  if(!d || d->state != DL_DONE || !name_ends_with(d->name, ".zip") || !path_allowed(d->path) ||
-     d->unzip == UZ_RUNNING) {
+  const int kind = d ? extract_kind(d->name) : EXTRACT_NO;
+  if(!d || d->state != DL_DONE || kind == EXTRACT_NO || !path_allowed(d->path) || d->unzip == UZ_RUNNING) {
     return;
   }
   if(unzip_running_id) {
@@ -8031,7 +8063,18 @@ download_unzip(download_t* d) {
   if(slash && slash != dir) {
     *slash = 0;
   }
-  unzip_folder_name(d->name, folder, sizeof(folder));
+  // A .zip with a ".z01" beside it is in volumes: extract.c reads those (unzip.c, one file).
+  job->archive = kind == EXTRACT_ARCHIVE;
+  if(!job->archive) {
+    char z01[1100];
+    snprintf(z01, sizeof(z01), "%.*s.z01", (int)strlen(d->path) - 4, d->path);
+    job->archive = !stat(z01, &st);
+  }
+  if(job->archive) {
+    extract_folder_name(d->name, folder, sizeof(folder));
+  } else {
+    unzip_folder_name(d->name, folder, sizeof(folder));
+  }
   snprintf(job->dest, sizeof(job->dest), "%s/%s", dir, folder);
   for(int i = 2; !stat(job->dest, &st) && i < 1000; i++) {
     snprintf(job->dest, sizeof(job->dest), "%s/%s (%d)", dir, folder, i);
@@ -8054,12 +8097,14 @@ download_unzip(download_t* d) {
   pthread_attr_init(&attr);
   pthread_attr_setstacksize(&attr, 256 << 10);  // the PS5 gives 64 KiB
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  const bool archive = job->archive;
+  const long long free_bytes = job->free_bytes;
   const int err = pthread_create(&thread, &attr, unzip_thread, job);
   pthread_attr_destroy(&attr);
   if(err) {
     rmdir(job->dest);
     free(job);
-    bar_notify("Não foi possível abrir o ZIP", "dismiss");
+    bar_notify(archive ? "Não foi possível abrir o arquivo" : "Não foi possível abrir o ZIP", "dismiss");
     return;
   }
   unzip_running_id = d->id;
@@ -8067,8 +8112,9 @@ download_unzip(download_t* d) {
   d->unzip = UZ_RUNNING;
   d->unzip_dir[0] = 0;
   downloads_changed = true;
-  bar_notify("A extrair o ZIP", "folder-open");
-  POC_LOG("unzip %d: into a new folder (%lld bytes free)", d->id, job->free_bytes);
+  bar_notify(archive ? "A extrair o arquivo" : "A extrair o ZIP", "folder-open");
+  POC_LOG("unzip %d: %s, into a new folder (%lld bytes free)", d->id, archive ? "an archive (extract.c)" : "a ZIP (unzip.c)",
+          free_bytes);
 }
 #endif
 

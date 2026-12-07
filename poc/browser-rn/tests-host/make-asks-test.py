@@ -127,7 +127,7 @@ static const std::regex cheat_name("[A-Z]{4}[0-9]{5}_[0-9A-Za-z.]+\\.(json|shn|m
 static const std::regex patch_url("https://raw\\.githubusercontent\\.com/illusionyy/PS-Game-Patch/main/patches/(xml|xml_prospero)/[A-Za-z0-9_-][A-Za-z0-9_.-]*\\.xml");
 static const std::regex patch_name("[A-Z]{4}[0-9]{5}\\.xml");
 static const std::regex set_told("window\\.bps5PatchSet && bps5PatchSet\\(\"[A-Z]{4}[0-9]{5}\", \"[0-9a-f]{16}\", (true|false), (true|false)\\)");
-static const std::regex state_told("window\\.bps5Patches && bps5Patches\\(\"[A-Z]{4}[0-9]{5}\", \\{saved: (true|false), etahen: [0-2], on: \"[01]{0,400}\"\\}\\)");
+static const std::regex state_told("window\\.bps5Patches && bps5Patches\\(\"[A-Z]{4}[0-9]{5}\", \\{saved: (true|false), etahen: [0-2], plugin: [01], on: \"[01]{0,400}\"\\}\\)");
 static const std::regex switch_name("0x[0-9a-f]{16}\\.txt");
 
 static std::string
@@ -296,16 +296,16 @@ main(int argc, char** argv) {
   check(tolds == t + 1 && told == "window.bps5PatchSet && bps5PatchSet(\"CUSA00900\", \"00000000b5505e57\", true, false)" &&
         file_text("etahen/patches/settings/0x00000000b5505e57.txt") == "1\n", "a switch turned on is not written and told", told);
   patches_tell("CUSA00900=xml=00000000b5505e57,00000000b5505e58");
-  check(told == "window.bps5Patches && bps5Patches(\"CUSA00900\", {saved: false, etahen: 1, on: \"10\"})", "the switches of a game are not told as they are", told);
+  check(told == "window.bps5Patches && bps5Patches(\"CUSA00900\", {saved: false, etahen: 1, plugin: 0, on: \"10\"})", "the switches of a game are not told as they are", told);
   patch_set("CUSA00900=xml=00000000b5505e57=0");
   check(told == "window.bps5PatchSet && bps5PatchSet(\"CUSA00900\", \"00000000b5505e57\", false, false)" &&
         file_text("etahen/patches/settings/0x00000000b5505e57.txt") == "0\n", "a switch turned off is not written and told", told);
   mkdir("etahen/patches/xml", 0777);
   fclose(fopen("etahen/patches/xml/CUSA00900.xml", "w"));
   patches_tell("CUSA00900=xml=00000000b5505e57");
-  check(told == "window.bps5Patches && bps5Patches(\"CUSA00900\", {saved: true, etahen: 1, on: \"0\"})", "a game's file on the console is not told", told);
+  check(told == "window.bps5Patches && bps5Patches(\"CUSA00900\", {saved: true, etahen: 1, plugin: 0, on: \"0\"})", "a game's file on the console is not told", told);
   patches_tell("CUSA00900=xml_prospero=");
-  check(told == "window.bps5Patches && bps5Patches(\"CUSA00900\", {saved: false, etahen: 1, on: \"\"})", "a game with no switches asked is not told as such", told);
+  check(told == "window.bps5Patches && bps5Patches(\"CUSA00900\", {saved: false, etahen: 1, plugin: 0, on: \"\"})", "a game with no switches asked is not told as such", told);
   unlink("etahen/patches/xml/CUSA00900.xml");
   rmdir("etahen/patches/xml");
   {

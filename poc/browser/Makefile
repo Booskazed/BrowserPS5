@@ -417,6 +417,20 @@ dl_rate.o: dl_rate.c dl_rate.h
 unzip.o: unzip.c unzip.h
 	$(CC) $(CFLAGS) -I$(HB)/include -c -o $@ unzip.c
 
+# extract.c (2026-12-07): "Extrair" for 7z, RAR, tar and archives in volumes, with the SDK's libarchive (and
+# the libraries it was built with, where the sysroot has them: UI_ARCHIVE_LIBS). On the PC: make extract_test,
+# against archives ci/extract-test.py makes.
+extract.o: extract.c extract.h unzip.h
+	$(CC) $(CFLAGS) -I$(HB)/include -c -o $@ extract.c
+UI_ARCHIVE_LIBS := $(HB)/lib/libarchive.a $(wildcard $(HB)/lib/libxml2.a) $(wildcard $(HB)/lib/libexpat.a) \
+                   $(wildcard $(HB)/lib/liblzma.a) $(wildcard $(HB)/lib/libbz2.a) $(wildcard $(HB)/lib/liblz4.a) \
+                   $(wildcard $(HB)/lib/libb2.a) $(wildcard $(HB)/lib/libiconv.a)
+extract_test: extract_test.c extract.c extract.h unzip.c unzip.h ../../ci/extract-test.py
+	gcc -std=gnu11 -g -O1 -Wall -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ \
+	    extract_test.c extract.c unzip.c -larchive -lz -lpthread
+	./extract_test names
+	python3 ../../ci/extract-test.py ./extract_test
+
 # files.c: the console's files for the phone (docs/18-ficheiros-no-telemovel.md).
 files.o: files.c files.h
 	$(CC) $(CFLAGS) -c -o $@ files.c
@@ -447,7 +461,7 @@ torbox_http.o: torbox_http.c torbox.h
 logins.o: logins.c logins.h
 	$(CC) $(CFLAGS) -c -o $@ logins.c
 
-UI_OBJS := address.o pages.o shot.o overlay.o settings.o phone.o system.o side_card.o dl_rate.o unzip.o files.o session.o torrent.o \
+UI_OBJS := address.o pages.o shot.o overlay.o settings.o phone.o system.o side_card.o dl_rate.o unzip.o extract.o files.o session.o torrent.o \
            torbox.o torbox_http.o logins.o $(TITLE)/remote.o
 
 # 2026-11-11 (BrowserPS5 RN): ask_box.c, the window of a page's alert(),

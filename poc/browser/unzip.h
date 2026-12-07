@@ -29,6 +29,7 @@ enum {
   UNZIP_ERR_WRITE = -4,     // a file or folder could not be written
   UNZIP_ERR_DATA = -5,      // an entry's data is broken (CRC, size)
   UNZIP_ERR_CANCELLED = -6,
+  UNZIP_ERR_VOLUME = -7,    // extract.c: a volume of the set is not there (result.entry: its name)
 };
 
 /* The most entries a ZIP may have here. */

@@ -25,6 +25,11 @@
  ],
  "day": "%w %d %m",
  "texts": {
+  "A extrair o arquivo": "Archief wordt uitgepakt",
+  "Este arquivo está estragado ou não é suportado": "Dit archief is beschadigd of wordt niet ondersteund",
+  "Não há espaço para extrair este arquivo": "Niet genoeg ruimte om dit archief uit te pakken",
+  "Não foi possível escrever os ficheiros do arquivo": "De bestanden van het archief konden niet worden geschreven",
+  "Não foi possível abrir o arquivo": "Het archief kon niet worden geopend",
   "Voltar": "Terug",
   "Avançar": "Vooruit",
   "Recarregar": "Opnieuw laden",
@@ -611,6 +616,14 @@
   "Webhook esquecido": "Webhook vergeten"
  },
  "patterns": [
+  [
+   "Um ficheiro do arquivo está estragado: %s",
+   "Een bestand in het archief is beschadigd: %s"
+  ],
+  [
+   "Falta uma parte do arquivo: %s",
+   "Er ontbreekt een deel van het archief: %s"
+  ],
   [
    "Extraído para %s; %d ficaram de fora",
    "Uitgepakt naar %s; %d overgeslagen"

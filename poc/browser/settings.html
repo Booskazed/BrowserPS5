@@ -860,7 +860,10 @@ function renderDownloads() {
       o.onclick = () => send('download-open', String(d.id));
       row.appendChild(o);
     }
-    if (data.unzip && d.state === 'done' && /\.zip$/i.test(d.name) && d.unzip !== 'running') {
+    // (main.cpp extract_kind(): a .zip, 7z, RAR, tar; of a set of volumes its first, part1.rar or .001)
+    if (data.unzip && d.state === 'done' && d.unzip !== 'running'
+        && /\.(zip|rar|7z|tar|tgz|txz|tbz2?|tzst|tar\.(gz|xz|bz2|zst)|0{2,}1)$/i.test(d.name)
+        && !/\.part0*([2-9]|1\d)\d*\.rar$/i.test(d.name)) {
       const u = el('button', 'ib');
       u.title = 'Extrair';
       u.appendChild(icon('folder-open'));

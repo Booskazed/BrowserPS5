@@ -25,6 +25,11 @@
  ],
  "day": "%w, %d. %m",
  "texts": {
+  "A extrair o arquivo": "Archiv wird entpackt",
+  "Este arquivo está estragado ou não é suportado": "Dieses Archiv ist beschädigt oder wird nicht unterstützt",
+  "Não há espaço para extrair este arquivo": "Nicht genug Platz, um dieses Archiv zu entpacken",
+  "Não foi possível escrever os ficheiros do arquivo": "Die Dateien des Archivs konnten nicht geschrieben werden",
+  "Não foi possível abrir o arquivo": "Das Archiv konnte nicht geöffnet werden",
   "Voltar": "Zurück",
   "Avançar": "Vorwärts",
   "Recarregar": "Neu laden",
@@ -611,6 +616,14 @@
   "Webhook esquecido": "Webhook vergessen"
  },
  "patterns": [
+  [
+   "Um ficheiro do arquivo está estragado: %s",
+   "Eine Datei im Archiv ist beschädigt: %s"
+  ],
+  [
+   "Falta uma parte do arquivo: %s",
+   "Ein Teil des Archivs fehlt: %s"
+  ],
   [
    "Extraído para %s; %d ficaram de fora",
    "Entpackt nach %s; %d ausgelassen"
