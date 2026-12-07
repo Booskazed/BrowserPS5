@@ -493,9 +493,25 @@ update_after_elf.o: update_after_elf.S update_after.elf
 update_test: update_test.c update.c update.h xps5/json.c xps5/mem.c $(COMMON)/sha256.h
 	gcc -std=gnu11 -g -O1 -Wall -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ update_test.c update.c xps5/json.c xps5/mem.c
 	./update_test
+# bgdl.elf (2026-12-07): the downloads that were running go on once the browser has left (../bgdl/main.c says
+# how). The browser hands them over as it leaves (bgdl_hand_over()) and takes them back as it opens.
+BGDL := ../bgdl
+bgdl.elf: $(BGDL)/main.c $(BGDL)/bgmap.c $(BGDL)/bgmap.h $(BGDL)/bgdl.h $(COMMON)/poc_log.h
+	$(CC) -Wall -Werror -O2 -I$(COMMON) -I$(HB)/include -o $@ $(BGDL)/main.c $(BGDL)/bgmap.c \
+	    $(HB)/lib/libcurl.a $(HB)/lib/libpsl.a $(HB)/lib/libssl.a $(HB)/lib/libcrypto.a $(UI_OPTIONAL_LIBS) $(HB)/lib/libz.a
+bgdl_elf.o: bgdl_elf.S bgdl.elf
+	$(CC) -c -o $@ bgdl_elf.S
+# On the PC: the maps (bgmap_test.c), then bgdl itself, built with the PC's libcurl, against a server of the
+# test's own (ci/bgdl-host-test.py).
+bgdl_test: $(BGDL)/bgmap.c $(BGDL)/bgmap.h $(BGDL)/bgmap_test.c $(BGDL)/main.c $(BGDL)/bgdl.h ../../ci/bgdl-host-test.py
+	gcc -std=gnu11 -g -O1 -Wall -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -o bgmap_test $(BGDL)/bgmap_test.c $(BGDL)/bgmap.c
+	./bgmap_test
+	gcc -std=gnu11 -g -O1 -Wall -Werror -Wno-format-truncation -DBGDL_HOST -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+	    -o bgdl_host $(BGDL)/main.c $(BGDL)/bgmap.c -lcurl
+	python3 ../../ci/bgdl-host-test.py ./bgdl_host
 ifdef APP_RN
     UI_OBJS += ask_box.o $(PVG_OBJS) games.o xps5-game.o xps5-json.o xps5-mem.o xps5-trophy.o xps5-captures.o health.o \
-               play_after_elf.o share.o update.o update_net.o update_after_elf.o
+               play_after_elf.o share.o update.o update_net.o update_after_elf.o bgdl_elf.o
 endif
 
 # The SDK's ports the UI links besides curl: brotli and zstd only where the sysroot has them (the build

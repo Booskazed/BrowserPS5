@@ -4477,6 +4477,7 @@ typedef struct download {
   bool multi_tried;     // RN: whether it goes in several parts was decided (multi_begin())
   char final_url[4096]; // RN: the address its response came from (after the redirects): the other parts ask it
   bool kept;            // RN: left unfinished by a session before, with its file and its map: "Continuar" (multi_resume())
+  bool bg;              // RN: and bgdl had it while the browser was closed: it goes on by itself (multi_tick())
 } download_t;
 
 enum { UZ_NONE, UZ_RUNNING, UZ_DONE, UZ_FAILED };
@@ -5894,6 +5895,7 @@ static bool multi_test_off;  // (the tests': as with the settings' "Transferênc
 static bool multi_test_fall; // (the tests': the browser closes as if it fell: nothing is written down at the end)
 static void download_all_in(download_t* d);
 static bool multi_page_fine(WKPageRef p);
+static bool multi_resume(download_t* d);
 static void multi_pump(multi_t* m);
 static void multi_check(multi_t* m);
 static void multi_rest(multi_t* m, multi_seg_t* s);
@@ -6774,12 +6776,32 @@ multi_drop(multi_t* m, multi_seg_t* s) {
 static void
 multi_tick(void) {
   const double now = poc_now_ms();
+  // 2026-12-07: the downloads bgdl had while the browser was closed (../bgdl/main.c: their maps say "bg") go on
+  // by themselves, once the tab shown can ask for their parts (not a private one, not opening a page). Not in two
+  // minutes: they are downloads left unfinished as the others, "Continuar" in Downloads.
+  static bool bg_resumed;
+  if(!bg_resumed && now - app.start_ms > 3000) {
+    const WKPageRef shown = page(PAGE);
+    const bool late = now - app.start_ms > 120000;
+    if(late || (multi_page_fine(shown) && !multi_page_busy(shown))) {
+      bg_resumed = true;
+      for(download_t& d : downloads) {
+        if(d.id && d.bg && d.kept && d.state == DL_FAILED) {
+          d.bg = false;
+          if(!late) {
+            POC_LOG("download %d: it went on in the background while the browser was closed: it goes on here", d.id);
+            multi_resume(&d);
+          }
+        }
+      }
+    }
+  }
   static bool told;
   if(!told && now - app.start_ms > 7000) {  // once, with the bar there: downloads a session before left unfinished
     int kept = 0;
     told = true;
     for(const download_t& d : downloads) {
-      kept += d.id && d.kept && d.state == DL_FAILED;
+      kept += d.id && d.kept && !d.bg && d.state == DL_FAILED;  // (bgdl's go on by themselves: above)
     }
     if(kept) {
       bar_notify(lang_en() ? (kept > 1 ? LM("Downloads left unfinished: go on with them in Downloads")
@@ -7357,6 +7379,8 @@ multi_map_load(const char* map, download_t* d, multi_t* m) {
       snprintf(d->host, sizeof(d->host), "%s", value);
     } else if(d && !strcmp(line, "ask")) {
       snprintf(d->url, sizeof(d->url), "%s", value);
+    } else if(d && !strcmp(line, "bg")) {  // (written by bgdl: ../bgdl/bgmap.c)
+      d->bg = true;
     }
     line = next;
   }
@@ -9856,6 +9880,100 @@ game_play(const char* id) {
   stop((void*)1);
 }
 
+// Background downloads (2026-12-07; ../bgdl/main.c says how). The browser leaves as soon as the home screen is
+// over it (title.cpp), and the downloads stopped with it. Now the ones in parts that are running as it leaves
+// (their maps just written: multi_keep_all()) are handed to bgdl.elf, sent to the payload loader as play_after.elf
+// is, and go on without the browser; it takes them back when it opens (bgdl_take_back(), before partial_clean())
+// and goes on with them by itself (multi_tick(): bgdl's maps say "bg"). BGDL_OFF there: nothing is handed over.
+#include "../bgdl/bgdl.h"
+
+extern "C" const char bgdl_elf[], bgdl_elf_end[];
+
+static constexpr bool
+same_text(const char* a, const char* b) {
+  return *a == *b && (!*a || same_text(a + 1, b + 1));
+}
+static_assert(same_text(PARTIAL_DIR, BGDL_PARTIAL) && same_text(PARTIAL_NEAR, BGDL_NEAR), "bgdl.h: the browser's own folders");
+
+static void
+bgdl_hand_over(void) {
+  static char ask[8192];
+  struct stat st;
+  int maps = 0;
+  const char* url = 0;
+
+  if(multi_test_fall || !access(BGDL_OFF, F_OK)) {
+    return;
+  }
+  size_t n = 0;
+  for(const multi_t& m : multis) {
+    const download_t* d = m.id ? download_by_id(m.id) : 0;
+    if(d && d->state == DL_RUNNING && m.file[0] && m.map[0] && !stat(m.map, &st) && n + 800 < sizeof(ask)) {
+      n += (size_t)snprintf(ask + n, sizeof(ask) - n, "map %s\n", m.map);
+      url = url ? url : m.url;
+      maps++;
+    }
+  }
+  if(!maps) {
+    return;
+  }
+  char head[700];
+  snprintf(head, sizeof(head), "bgdl 1\npids %d %d\nlang %s\nagent %s\n", (int)getpid(), (int)getppid(), lang_code(),
+           user_agent_for(url));
+  const int fd = open(BGDL_ASK ".new", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  bool ok = fd >= 0 && write(fd, head, strlen(head)) == (ssize_t)strlen(head) && write(fd, ask, n) == (ssize_t)n
+            && write(fd, "end\n", 4) == 4;
+  if(fd >= 0) {
+    ok = !close(fd) && ok;
+  }
+  ok = ok && !rename(BGDL_ASK ".new", BGDL_ASK);
+  const size_t size = (size_t)(bgdl_elf_end - bgdl_elf);
+  ok = ok && loader_send(bgdl_elf, size);
+  if(!ok) {
+    unlink(BGDL_ASK ".new");
+    unlink(BGDL_ASK);
+    POC_LOG("downloads: %d not handed over (the request could not be written, or no payload loader took bgdl.elf): "
+            "they go on when the browser opens again", maps);
+    return;
+  }
+  POC_LOG("downloads: %d handed over to bgdl.elf (%zu bytes, with the payload loader): they go on in the background", maps, size);
+}
+
+// At the start, before partial_clean() reads the maps: a bgdl still running gives its downloads back (every map
+// written) and leaves. A request it has not read yet goes: this browser has them now.
+static void
+bgdl_take_back(void) {
+  struct sockaddr_in to;
+  struct timeval wait = {BGDL_STOP_MS / 1000, 0};
+  char answer[64] = {0};
+  const double from = poc_now_ms();
+  const int s = socket(AF_INET, SOCK_STREAM, 0);
+
+  if(s >= 0) {
+    memset(&to, 0, sizeof(to));
+    to.sin_family = AF_INET;
+    to.sin_port = htons(BGDL_PORT);
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait));
+    if(!connect(s, (struct sockaddr*)&to, sizeof(to))) {
+      size_t n = 0;
+      if(send(s, "stop\n", 5, 0) == 5) {
+        for(ssize_t r; n < sizeof(answer) - 1 && (r = recv(s, answer + n, sizeof(answer) - 1 - n, 0)) > 0;) {
+          n += (size_t)r;
+          if(memchr(answer, '\n', n)) {
+            break;
+          }
+        }
+      }
+      answer[strcspn(answer, "\r\n")] = 0;
+      POC_LOG("downloads: bgdl was running: %s after %.0f ms", answer[0] ? answer : "NO answer", poc_now_ms() - from);
+    }
+    close(s);
+  }
+  unlink(BGDL_ASK);
+}
+
 // The browser's own updates (2026-11-17; update.h says what an update is). Nobody is asked anything:
 //   - some seconds after the first page of a session, on a thread of its own (it sleeps, and its priority is
 //     under the browser's others): GitHub's list of the project's releases, UPDATE_EVERY_S apart at most; a newer
@@ -12319,6 +12437,7 @@ stop(void* fast) {
   stopped = true;
 #ifdef APP_RN
   multi_keep_all();
+  bgdl_hand_over();  // the ones running go on in the background
   update_stop = 1;  // an installer being fetched is given up: fetched again another time
 #endif
   phone_stop();
@@ -12757,6 +12876,8 @@ alone_main(void*) {  // main thread
   if(!stopped) {
     stopped = true;
     multi_keep_all();
+    bgdl_hand_over();
+    exit_note("main thread: the downloads running are handed over to bgdl, if any");
     unlink(SESSION_OPEN_FILE);  // a close, not a fall
     exit_note("main thread: done: _exit");
   }
@@ -22339,6 +22460,9 @@ main(void) {
 #endif
   ext_load(&extensions, EXTENSIONS_DIR);
   ad_hosts_init();
+#ifdef APP_RN
+  bgdl_take_back();  // (before the maps are read: bgdl writes them as it leaves)
+#endif
   partial_clean();
 #ifdef APP_RN
   downloads_from_folders();

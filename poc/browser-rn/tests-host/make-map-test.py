@@ -61,6 +61,7 @@ typedef struct download {
   char kind[8], name[256], host[256], dir[512], partial[600];
   long long received, total;
   char url[4096], final_url[4096];
+  bool bg;  // (a map bgdl wrote: ../../bgdl)
 } download_t;
 
 static char*

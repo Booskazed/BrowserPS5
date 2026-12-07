@@ -4,3 +4,5 @@ build*/
 *.elf
 *.tar
 *.zip
+poc/browser/*_test
+poc/browser/bgdl_host

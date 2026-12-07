@@ -28,7 +28,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential clang-18 lld-18 llvm-18 \
-            python3 xz-utils rsync zlib1g-dev ca-certificates wget
+            python3 xz-utils rsync zlib1g-dev libcurl4-openssl-dev ca-certificates wget
 
       - name: PS5 payload SDK with its ports (ps5-payload-dev/pacbrew-repo)
         run: |
@@ -61,8 +61,22 @@ jobs:
       - name: Unit tests (PC)
         run: make -C poc/browser test
 
+      - name: Background downloads, bgdl (PC, against a local server)
+        run: make -C poc/browser bgdl_test
+
+      - name: The browser's own code cut out of main.cpp (PC, sanitizers; poc/browser-rn/tests-host)
+        run: bash poc/browser-rn/tests-host/build-and-run.sh 3000 600
+
       - name: The browser (browser.elf)
         run: bash ci/build-ui.sh "$RUNNER_TEMP/webkit" out
+
+      - name: What the release's browser.elf and this one link (information)
+        run: |
+          for f in "$RUNNER_TEMP/release/data/homebrew/PPSA97024/browser.elf" out/browser.elf; do
+            echo "== $f: $(stat -c %s "$f") bytes"
+            strings -a "$f" | grep -m3 -E '^(OpenSSL|LibreSSL) [0-9]|^libcurl/[0-9]|^curl [0-9]' || true
+            strings -a "$f" | grep -c -i brotli || true
+          done
 
       - name: The installer (BrowserPS5.elf) with the new browser
         run: |
