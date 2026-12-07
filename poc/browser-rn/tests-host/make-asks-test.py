@@ -43,6 +43,7 @@ program = r'''// MADE by make-asks-test.py from browser/main.cpp: the code as it
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
