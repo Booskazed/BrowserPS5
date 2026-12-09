@@ -821,6 +821,7 @@ function renderDownloads() {
     if (d.state === 'running') {
       line.push(d.total > 0 ? T('%s% de %s', pct, size(d.total)) : size(d.received));
       if (d.speed > 0) line.push(size(d.speed) + '/s');
+      if (d.background) line.push(T('continua em segundo plano'));  // RN: bgdl's, while the browser is open
       if (d.waiting) line.push(T('à espera da rede, continua sozinha'));
       else if (d.stalled) line.push(T('parada'));
       if (d.speed > 0 && d.left >= 0) line.push(T('faltam %s', timeLeft(d.left)));
@@ -846,7 +847,7 @@ function renderDownloads() {
       p.onclick = () => send('download-pause', String(d.id));
       row.appendChild(p);
     }
-    if (d.state === 'running' || d.state === 'waiting') {
+    if ((d.state === 'running' || d.state === 'waiting') && !d.background) {
       const x = el('button', 'ib x');
       x.title = 'Cancelar';
       x.appendChild(icon('dismiss'));

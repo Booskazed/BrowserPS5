@@ -4479,6 +4479,8 @@ typedef struct download {
   char final_url[4096]; // RN: the address its response came from (after the redirects): the other parts ask it
   bool kept;            // RN: left unfinished by a session before, with its file and its map: "Continuar" (multi_resume())
   bool bg;              // RN: and bgdl had it while the browser was closed: it goes on by itself (multi_tick())
+  bool held;            // RN: bgdl goes on with it while the browser is open: its line shows bgdl's progress (bgdl_line())
+  char held_map[700];   // RN: its map, bgdl's
 } download_t;
 
 enum { UZ_NONE, UZ_RUNNING, UZ_DONE, UZ_FAILED };
@@ -7344,6 +7346,9 @@ download_cancelled(WKDataRef, const void* info) {
 static void
 download_cancel(download_t* d) {
 #ifdef APP_RN
+  if(d->held) {  // bgdl's, in the background: nothing here stops it, and its file is not the browser's to remove
+    return;
+  }
   if(d->kept && d->state == DL_FAILED) {  // one a session before left: what there is of it goes
     multi_kept_forget(d);
     return;
@@ -7480,6 +7485,213 @@ bgdl_holds(const char* path) {
   return false;
 }
 
+// 2026-12-09: the downloads bgdl goes on with while the browser is open were in no line of the list: the user,
+// back in the browser, took the download for stopped. Each is a line now, "running", its bytes and speed those
+// bgdl says ("status", asked every 2 s by a thread of its own: bgdl answers between its transfers, and the screen
+// waits for none of it). Its file stays bgdl's: no cancel, no pause, nothing removed (download_cancel()). bgdl
+// ends it (its map gone: the file is in its folder) or leaves it to the browser (its map there: "Continuar", as
+// one a session before left).
+static int bgdl_say(const char* line, char* answer, size_t size);
+
+static pthread_mutex_t bgdl_seen_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+  int seq;    // one more for each answer (or none)
+  bool gone;  // no bgdl answers any more
+  int count;
+  struct {
+    char name[256];
+    int state;  // bgdl's: 0 running, 1 done, 2 left to the browser
+    long long have, total;
+  } job[4];
+} bgdl_seen;
+static bool bgdl_watching;
+
+static void*
+bgdl_watch(void*) {
+  static char answer[2048];
+  for(bool gone = false; !gone;) {
+    usleep(2000 * 1000);
+    const int n = bgdl_say("status\n", answer, sizeof(answer));
+    if(n >= 0 && (n < 4 || strcmp(answer + n - 4, "end\n"))) {
+      continue;  // (an answer cut short: the next one)
+    }
+    gone = n < 0;
+    pthread_mutex_lock(&bgdl_seen_lock);
+    bgdl_seen.gone = gone;
+    bgdl_seen.count = 0;
+    for(char* line = answer; !gone && *line && bgdl_seen.count < 4;) {
+      char* next = strchr(line, '\n');
+      if(!next) {
+        break;
+      }
+      *next = 0;
+      char* tab = strchr(line, '\t');
+      long long have = 0, total = 0;
+      int state = 0;
+      if(tab && sscanf(tab + 1, "%d\t%lld\t%lld", &state, &have, &total) == 3 && (size_t)(tab - line) < sizeof(bgdl_seen.job[0].name)) {
+        *tab = 0;
+        snprintf(bgdl_seen.job[bgdl_seen.count].name, sizeof(bgdl_seen.job[0].name), "%s", line);
+        bgdl_seen.job[bgdl_seen.count].state = state;
+        bgdl_seen.job[bgdl_seen.count].have = have;
+        bgdl_seen.job[bgdl_seen.count].total = total;
+        bgdl_seen.count++;
+      }
+      line = next + 1;
+    }
+    bgdl_seen.seq++;
+    pthread_mutex_unlock(&bgdl_seen_lock);
+  }
+  POC_LOG("downloads: bgdl answers no more (it ended)");
+  return 0;
+}
+
+static void
+bgdl_line(const char* map) {
+  static multi_t probe;
+  download_t* d = 0;
+
+  for(download_t& slot : downloads) {
+    if(slot.id && slot.held && !strcmp(slot.held_map, map)) {
+      return;  // (a line already)
+    }
+    if(!slot.id && !d) {
+      d = &slot;
+    }
+  }
+  if(!d) {
+    return;
+  }
+  memset(d, 0, sizeof(*d));
+  const bool loaded = multi_map_load(map, d, &probe);
+  memset(&probe, 0, sizeof(probe));
+  if(!loaded) {
+    memset(d, 0, sizeof(*d));
+    return;
+  }
+  d->id = ++download_ids;
+  d->state = DL_RUNNING;
+  d->held = d->chosen = true;
+  d->bg = false;
+  d->partial[0] = d->url[0] = d->final_url[0] = 0;  // (bgdl's: nothing here asks for it or removes it)
+  snprintf(d->held_map, sizeof(d->held_map), "%s", map);
+  if(!d->name[0]) {
+    snprintf(d->name, sizeof(d->name), "transferencia-%d", d->id);
+  }
+  if(!d->kind[0]) {
+    snprintf(d->kind, sizeof(d->kind), "file");
+  }
+  dl_rate_start(&d->rate, d->received, poc_now_ms());
+  downloads_changed = true;
+  POC_LOG("download %d: bgdl goes on with it in the background: %lld of %lld bytes are in (its line shows bgdl's)", d->id,
+          d->received, d->total);
+  if(!bgdl_watching) {
+    pthread_t thread;
+    bgdl_watching = !pthread_create(&thread, 0, bgdl_watch, 0);
+    if(bgdl_watching) {
+      pthread_detach(thread);
+    }
+  }
+}
+
+// The map is the browser's again: bgdl has nothing more to do with it.
+static void
+bgdl_release(const char* map) {
+  for(int i = 0; i < bgdl_held_count; i++) {
+    if(!strcmp(bgdl_held[i].map, map)) {
+      bgdl_held[i] = bgdl_held[--bgdl_held_count];
+      return;
+    }
+  }
+}
+
+// The tick: what bgdl said last, to the lines.
+static void
+bgdl_lines_tick(void) {
+  static int seq_used;
+  static struct {
+    char name[256];
+    int state;
+    long long have, total;
+  } job[4];
+  int count = 0;
+  bool gone = false;
+
+  if(!bgdl_watching) {
+    return;
+  }
+  pthread_mutex_lock(&bgdl_seen_lock);
+  const bool fresh = bgdl_seen.seq != seq_used;
+  if(fresh) {
+    seq_used = bgdl_seen.seq;
+    gone = bgdl_seen.gone;
+    count = bgdl_seen.count;
+    memcpy(job, bgdl_seen.job, sizeof(job));
+  }
+  pthread_mutex_unlock(&bgdl_seen_lock);
+  if(!fresh) {
+    return;
+  }
+  const double now = poc_now_ms();
+  for(download_t& d : downloads) {
+    if(!d.id || !d.held) {
+      continue;
+    }
+    int k = -1;
+    for(int i = 0; i < count && k < 0; i++) {
+      k = !strcmp(job[i].name, d.name) ? i : -1;
+    }
+    struct stat st;
+    const int state = k >= 0 ? job[k].state : gone || count ? (stat(d.held_map, &st) ? 1 : 2) : -1;
+    if(state == 0) {
+      if(job[k].have != d.received) {
+        d.received = job[k].have;
+        d.total = job[k].total > 0 ? job[k].total : d.total;
+        dl_rate_add(&d.rate, d.received, now);
+        downloads_changed = true;
+      }
+      continue;
+    }
+    if(state < 0) {
+      continue;
+    }
+    d.held = false;
+    bgdl_release(d.held_map);
+    downloads_changed = true;
+    if(state == 1) {  // in its folder (as bgdl_unique_path() names it: its own name when it was free)
+      char to[1100];
+      snprintf(to, sizeof(to), "%s/%s", d.dir, d.name);
+      d.state = DL_DONE;
+      d.received = d.total;
+      if(d.dir[0] && !stat(to, &st) && st.st_size == d.total) {
+        snprintf(d.path, sizeof(d.path), "%s", to);
+      }
+      POC_LOG("download %d: bgdl ended it: all in (%s)", d.id, d.path[0] ? d.path : "its folder");
+      continue;
+    }
+    // Left to the browser (the server refused bgdl, or the drive): as one a session before left.
+    static multi_t probe;
+    char map[700];
+    snprintf(map, sizeof(map), "%s", d.held_map);
+    const int id = d.id;
+    memset(&d, 0, sizeof(d));
+    const bool loaded = multi_map_load(map, &d, &probe);
+    memset(&probe, 0, sizeof(probe));
+    d.id = id;
+    d.state = loaded ? DL_FAILED : DL_CANCELLED;
+    d.kept = d.can_retry = d.multi_tried = loaded;
+    d.status = 200;
+    d.chosen = d.dir[0] != 0;
+    d.bg = false;
+    if(!d.name[0]) {
+      snprintf(d.name, sizeof(d.name), "transferencia-%d", d.id);
+    }
+    if(!d.kind[0]) {
+      snprintf(d.kind, sizeof(d.kind), "file");
+    }
+    POC_LOG("download %d: bgdl left it to the browser: %lld of %lld bytes are in (\"Continuar\")", d.id, d.received, d.total);
+  }
+}
+
 // At the start (partial_clean()): the downloads a session before left unfinished, each with its map and its
 // file, are lines of the list ("Interrompida"); their files are the ones partial_clean_in() leaves.
 static char multi_kept_files[4][640];
@@ -7510,7 +7722,10 @@ multi_kept_scan(void) {
     struct stat st;
     download_t* d = 0;
     snprintf(map, sizeof(map), PARTIAL_DIR "/%s", e->d_name);
-    if(bgdl_holds(map)) {  // (bgdl goes on with it)
+    if(bgdl_holds(map)) {  // (bgdl goes on with it: a line of the list all the same, bgdl_line())
+      if(n > 4 && !strcmp(e->d_name + n - 4, ".map")) {
+        bgdl_line(map);
+      }
       continue;
     }
     if(n > 8 && (!strcmp(e->d_name + n - 8, ".map.tmp") || !strcmp(e->d_name + n - 8, ".map.now"))) {
@@ -8475,6 +8690,7 @@ downloads_json(text_t* t) {
       text_printf(t, ", \"waiting\": %s", running && m && m->trouble && now - m->bytes_ms > 3000 ? "true" : "false");
       text_printf(t, ", \"resume\": %s", d->kept && d->state == DL_FAILED ? "true" : "false");
       text_printf(t, ", \"pause\": %s", running && m && m->file[0] && m->map[0] ? "true" : "false");
+      text_printf(t, ", \"background\": %s", d->held ? "true" : "false");
     }
 #endif
     text_printf(t, ", \"kind\": \"%s\", \"unzip\": \"%s\", \"unzip_percent\": %d, \"unzip_dir\": ",
@@ -17609,6 +17825,7 @@ tick(void*) {
   downloads_tell();
 #ifdef APP_RN
   multi_tick();
+  bgdl_lines_tick();
 #endif
   session_tick();
 #if defined(APP_RN) && defined(REMOTE_UI)

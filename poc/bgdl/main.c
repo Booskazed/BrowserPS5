@@ -71,8 +71,10 @@ along with this program; see the file COPYING. If not, see
 #endif
 
 #define JOBS       4
-#define WORKERS    8              // a download's connections at most (the browser's MULTI_WORKERS)
-#define CONNS      16
+#define WORKERS    8              // a download's connections at most (the browser's MULTI_WORKERS)...
+#define WORKERS_FAR 16            // ... and from a server FAR_MS away or more (far_enough())
+#define FAR_MS     40
+#define CONNS      24
 #define HOLD       (2 << 20)      // what a connection holds before it writes: few, large writes (a USB drive's exFAT)
 #define MIN_PIECE  (8LL << 20)    // no part is cut smaller
 #define CUT_ALIGN  (1LL << 20)   // where a part is cut (not ALIGN: <sys/param.h> has one)
@@ -97,6 +99,7 @@ typedef struct job {
   double hold_ms;  // no connection before this
   double bytes_ms; // its last bytes
   double trouble_ms;
+  double rtt_ms;   // the server's round trip (a connect's time), 0: not known yet
   long long had;   // what its file had at the start
   long long said;  // and at the last line of the log
   double said_ms;
@@ -392,6 +395,30 @@ response_fine(conn_t* c) {
 }
 
 
+// A connection brings 512 KiB per round trip at most (socket_made()), so 8 of them from a server 88 ms away bring
+// 47.7 MB/s at most (2026-12-09: a 222 GB file from OVH's Beauharnois, Canada, to a console in France: 38-44 MB/s
+// with 8, where a nearer server gave 100 MB/s). Under FAR_MS, 8 bring 100 MB/s and more: they stay 8. The round
+// trip is the first connect's time (a connection used again has none to time); a server that refuses some of
+// them (429, 503) has its limit lowered as before (conn_end()).
+static void
+far_enough(conn_t* c) {
+  job_t* j = c->job;
+  curl_off_t looked = 0, connected = 0;
+
+  if(j->rtt_ms > 0 || curl_easy_getinfo(c->e, CURLINFO_NAMELOOKUP_TIME_T, &looked) != CURLE_OK
+     || curl_easy_getinfo(c->e, CURLINFO_CONNECT_TIME_T, &connected) != CURLE_OK || connected <= looked) {
+    return;
+  }
+  j->rtt_ms = (double)(connected - looked) / 1e3;
+  if(j->rtt_ms >= FAR_MS && j->limit == WORKERS) {
+    j->limit = WORKERS_FAR;
+    say("%s: the server is %.0f ms away: up to %d connections", j->map.name, j->rtt_ms, j->limit);
+  } else {
+    say("%s: the server is %.0f ms away", j->map.name, j->rtt_ms);
+  }
+}
+
+
 static size_t
 on_body(char* data, size_t size, size_t count, void* arg) {
   conn_t* c = (conn_t*)arg;
@@ -402,6 +429,9 @@ on_body(char* data, size_t size, size_t count, void* arg) {
   if(!c->checked) {
     c->checked = 1;
     c->fine = response_fine(c);
+    if(c->fine) {
+      far_enough(c);
+    }
   }
   if(!c->fine) {
     return 0;

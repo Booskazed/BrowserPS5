@@ -44,6 +44,7 @@ Object.assign(LANG_EN, {
   'Esquecer': 'Forget',
   'Transferências rápidas': 'Fast downloads',
   'à espera da rede, continua sozinha': 'waiting for the network, goes on by itself',
+  'continua em segundo plano': 'goes on in the background',
   'Interrompida': 'Interrupted',
   'Pausar': 'Pause',
   'Continuar de onde ficou': 'Go on from where it stopped',
