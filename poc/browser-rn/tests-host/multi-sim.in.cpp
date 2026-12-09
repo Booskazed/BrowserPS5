@@ -128,8 +128,11 @@ static struct { double start_ms; } app;
 static const char* download_dir(const char*) { return settings.downloads_dir; }
 typedef struct { int unused; } dl_rate_t;
 static void dl_rate_add(dl_rate_t*, long long, double) {}
+static void dl_rate_start(dl_rate_t*, long long, double) {}
 static void dialog_hide(void) {}
 static int dialog_download;
+#include <pthread.h>
+#include <unistd.h>
 // (the map's thread: its work at once, on this one)
 #define pthread_create(thread, attr, fn, arg) ((void)(thread), fn(arg), 0)
 #define pthread_detach(thread) ((void)0)
@@ -170,6 +173,8 @@ download_by_id(int id) {
 // ======================================================== the browser's own code, from here ...
 @ENGINE@
 // ======================================================== ... to here
+// (no bgdl here: none answers)
+static int bgdl_say(const char*, char* answer, size_t) { answer[0] = 0; return -1; }
 static bool
 multi_page_fine(WKPageRef p) {
   return p == &pages[1] || (p == &pages[0] && !tab_closed);
