@@ -78,6 +78,10 @@ along with this program; see the file COPYING. If not, see
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__FreeBSD__) || defined(__PROSPERO__)
+#include <sys/sysctl.h>  // the memory brake (mem_brake()): the processes' memory
+#include <sys/user.h>
+#endif
 
 #ifdef GPU_COMPOSITING
 #include <stddef.h>
@@ -5936,7 +5940,8 @@ typedef struct multi {
   char map[700];         // its map's file: with it another session goes on with the download (multi_resume())
   int most;              // the most connections it had at once
   int limit;             // how many the server takes at once (MULTI_WORKERS until it refuses one: HTTP 429 and the like)
-  int helped;            // other connections that were given a part so far
+  int brake;             // how many the memory brake lets it have for now (0: no brake; mem_brake())
+  int helped;           // other connections that were given a part so far
   int refused;           // refusals in a row since the last one given
   double hold_ms;        // no new connection is asked for before this (after a refusal)
   char file[640];        // the file's name while it is in parts
@@ -5952,6 +5957,7 @@ static bool multi_resume(download_t* d);
 static void multi_pump(multi_t* m);
 static void multi_check(multi_t* m);
 static void multi_rest(multi_t* m, multi_seg_t* s);
+static void download_pause(download_t* d);
 
 static multi_t*
 multi_of(int id) {
@@ -6233,6 +6239,19 @@ multi_abandon(multi_t* m, const char* why) {
   download_t* d = download_by_id(m->id);
   const bool gone = m->main_gone;
 
+  // 2026-12-17: a download gone on with ("Continuar", or by itself after bgdl) whose server now gives the whole file
+  // (HTTP 200: Gofile, its link asked for from another session) lost the 4.8 GB it had: the file was removed. What
+  // is in stays, paused: "Continuar" asks again later (once the site's page was opened again, say).
+  if(gone && d && d->state == DL_RUNNING && !d->written && m->file[0] && m->map[0] && d->received > 0) {
+    POC_LOG("download %d: stopped, kept with %lld bytes in (%s): go on with it later", m->id, d->received, why);
+    download_pause(d);
+    if(d->kept) {
+      bar_notify(lang_en() ? LM("The server stopped the download: it is kept, go on with it later in Downloads")
+                           : "O servidor parou a transferência: fica guardada, continua-a mais tarde em Transferências",
+                 "arrow-download");
+      return;
+    }
+  }
   POC_LOG("download %d: %s (%s)", m->id,
           gone ? "FAILED: its own connection was stopped already" : "in one part after all", why);
   if(!gone && d && m->file[0]) {
@@ -6340,7 +6359,8 @@ multi_pump(multi_t* m) {
   if(busy > m->most) {
     m->most = busy;
   }
-  if(busy >= (m->trouble || m->solo ? 1 : m->limit)) {  // after a failure: one at a time until bytes come (multi_trouble())
+  const int most_now = m->brake > 0 && m->brake < m->limit ? m->brake : m->limit;  // (the memory brake: mem_brake())
+  if(busy >= (m->trouble || m->solo ? 1 : most_now)) {  // after a failure: one at a time until bytes come (multi_trouble())
     return;
   }
   if(!pick && most && most_left >= 2 * MULTI_SPLIT_MIN && m->segs < MULTI_SEGS && m->judged && !m->solo) {
@@ -6824,11 +6844,193 @@ multi_drop(multi_t* m, multi_seg_t* s) {
   multi_trouble(m);
 }
 
+// The memory brake (2026-12-17). A download in parts from a near, fast server (Gofile, Paris: ~85 MB/s with 8
+// connections) filled the console: the engine's processes grew by about as much as came in, the swap went from
+// 0.5 GB to 4.9 GB in three minutes and the system's page table ran out at ~4.5 GB in ("[KERNEL] system page table
+// exhausted", the download stalled, the console near a fall). The engine writes a part's bytes on its main thread
+// and nothing holds curl back meanwhile: what comes faster than that is written waits in memory, unbounded. The
+// same file by bgdl (its own reads and writes) or from a farther server (40 MB/s) never did it. Here: every 2 s the
+// address space of every process is added up; while a download is in parts, if it holds MEM_BRAKE_OVER more than
+// its lowest and grew by more than MEM_BRAKE_GROW a second over 8 s, each download in parts gives up a connection
+// (the rest of its piece is another's later); after MEM_BRAKE_EASE_MS with no growth, one comes back. The line is
+// then as fast as the engine writes, not slower: with 8 connections at once the speed is whatever the disk path
+// takes. Away from the console (the tests): no reading, no brake.
+#define MEM_BRAKE_MS 2000
+#define MEM_BRAKE_SAMPLES 5               // 8 s between the first and the last
+#define MEM_BRAKE_OVER (768LL << 20)
+#define MEM_BRAKE_GROW (8.0 * (1 << 20))  // bytes a second
+#define MEM_BRAKE_CALM (1.0 * (1 << 20))
+#define MEM_BRAKE_EASE_MS 30000
+#define MEM_BRAKE_AGAIN_MS 10000
+
+// Every process's address space in use (swapped out included), and the largest one, for the log. False: the
+// system did not say.
+static bool
+mem_all_bytes(long long* total, char* largest, size_t largest_size) {
+#if defined(__FreeBSD__) || defined(__PROSPERO__)
+  int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC};
+  size_t bytes = 0;
+  if(sysctl(mib, 3, 0, &bytes, 0, 0) || !bytes) {
+    return false;
+  }
+  bytes += 16 * sizeof(struct kinfo_proc);
+  char* buffer = (char*)malloc(bytes);
+  if(!buffer) {
+    return false;
+  }
+  if(sysctl(mib, 3, buffer, &bytes, 0, 0) || bytes < sizeof(struct kinfo_proc)) {
+    free(buffer);
+    return false;
+  }
+  const struct kinfo_proc* first = (const struct kinfo_proc*)buffer;
+  const size_t entry = first->ki_structsize > 0 ? (size_t)first->ki_structsize : sizeof(struct kinfo_proc);
+  if(entry < sizeof(struct kinfo_proc)) {  // (a layout this was not built for: no brake rather than a wrong one)
+    free(buffer);
+    return false;
+  }
+  long long sum = 0, most = -1;
+  const struct kinfo_proc* big = 0;
+  for(size_t at = 0; at + entry <= bytes; at += entry) {
+    const struct kinfo_proc* k = (const struct kinfo_proc*)(buffer + at);
+    const long long size = (long long)k->ki_size;
+    sum += size;
+    if(size > most) {
+      most = size;
+      big = k;
+    }
+  }
+  if(largest_size) {
+    if(big) {
+      snprintf(largest, largest_size, "pid %d (parent %d, this browser %d) \"%s\": %lld MB, %lld MB resident", (int)big->ki_pid,
+               (int)big->ki_ppid, (int)getpid(), big->ki_comm, most >> 20,
+               ((long long)big->ki_rssize * (long long)getpagesize()) >> 20);
+    } else {
+      largest[0] = 0;
+    }
+  }
+  free(buffer);
+  *total = sum;
+  return sum > 0;
+#else
+  (void)total;
+  (void)largest;
+  (void)largest_size;
+  return false;
+#endif
+}
+
+static void
+mem_brake(void) {
+  static double look_ms, brake_ms, calm_ms, log_ms;
+  static long long seen[MEM_BRAKE_SAMPLES];
+  static int samples;
+  static long long lowest;
+  static bool blind;
+  const double now = poc_now_ms();
+  char largest[200];
+  long long total = 0;
+
+  if(blind || now - look_ms < MEM_BRAKE_MS) {
+    return;
+  }
+  look_ms = now;
+  if(!mem_all_bytes(&total, largest, sizeof(largest))) {
+    blind = true;
+    POC_LOG("memory brake: off (the system does not say how much memory the processes use)");
+    return;
+  }
+  if(!lowest || total < lowest) {
+    lowest = total;
+  }
+  memmove(seen, seen + 1, sizeof(seen) - sizeof(*seen));
+  seen[MEM_BRAKE_SAMPLES - 1] = total;
+  if(samples < MEM_BRAKE_SAMPLES) {
+    samples++;
+  }
+  int in_parts = 0;
+  for(multi_t& m : multis) {
+    if(m.id && !m.solo && multi_workers(&m) > 0) {
+      in_parts++;
+    }
+  }
+  if(!in_parts) {
+    for(multi_t& m : multis) {
+      m.brake = 0;
+    }
+    calm_ms = 0;
+    return;
+  }
+  if(samples < MEM_BRAKE_SAMPLES) {
+    return;
+  }
+  const double grow = (double)(seen[MEM_BRAKE_SAMPLES - 1] - seen[0]) / ((MEM_BRAKE_SAMPLES - 1) * MEM_BRAKE_MS / 1e3);
+  const long long over = total - lowest;
+  if(now - log_ms >= 30000) {
+    log_ms = now;
+    POC_LOG("memory: %lld MB in all, %lld MB over the lowest, %+.1f MB/s; the largest: %s", total >> 20, over >> 20,
+            grow / (1 << 20), largest);
+  }
+  if(over > MEM_BRAKE_OVER && grow > MEM_BRAKE_GROW && now - brake_ms >= MEM_BRAKE_AGAIN_MS) {
+    brake_ms = now;
+    calm_ms = 0;
+    for(multi_t& m : multis) {
+      const int workers = m.id && !m.solo ? multi_workers(&m) : 0;
+      if(workers <= 1) {
+        continue;
+      }
+      int keep = over > (3LL << 30) ? workers / 2 : workers - 1;
+      keep = keep < 1 ? 1 : keep;
+      m.brake = keep;
+      for(int extra = workers - keep; extra > 0; extra--) {  // the parts with the most left give way first
+        multi_seg_t* pick = 0;
+        for(int i = 0; i < m.segs; i++) {
+          multi_seg_t* s = &m.seg[i];
+          if(s->state == MS_FLOWING && !s->main
+             && (!pick || s->to - s->from - s->got > pick->to - pick->from - pick->got)) {
+            pick = s;
+          }
+        }
+        if(!pick) {
+          break;
+        }
+        pick->dropping = true;  // what it brought stays; the rest of its piece is another's (multi_rest())
+        multi_stop(&m, pick);
+      }
+      POC_LOG("download %d: memory brake: the processes hold %lld MB more than at their lowest and grow %.1f MB/s "
+              "(the engine writes slower than the line brings): %d connection(s) for now", m.id, over >> 20,
+              grow / (1 << 20), keep);
+    }
+    return;
+  }
+  if(grow > MEM_BRAKE_CALM) {
+    calm_ms = 0;
+    return;
+  }
+  if(!calm_ms) {
+    calm_ms = now;
+  }
+  if(now - calm_ms < MEM_BRAKE_EASE_MS) {
+    return;
+  }
+  calm_ms = now;
+  for(multi_t& m : multis) {
+    if(m.id && m.brake) {
+      m.brake++;
+      if(m.brake >= m.limit) {
+        m.brake = 0;
+      }
+      POC_LOG("download %d: memory brake eased: %s", m.id, m.brake ? "one more connection" : "off");
+      multi_pump(&m);
+    }
+  }
+}
+
 // A part asked for and not begun in eight seconds (its navigation was lost); and, five seconds after the others
 // began to bring bytes, whether they are worth it.
 static void
 multi_tick(void) {
   const double now = poc_now_ms();
+  mem_brake();
   // 2026-12-07: the downloads bgdl had while the browser was closed (../bgdl/main.c: their maps say "bg") go on
   // by themselves, once the tab shown can ask for their parts (not a private one, not opening a page). Not in two
   // minutes: they are downloads left unfinished as the others, "Continuar" in Downloads.
