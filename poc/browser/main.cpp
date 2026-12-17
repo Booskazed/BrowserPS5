@@ -7025,12 +7025,83 @@ mem_brake(void) {
   }
 }
 
+// Room where the file is (2026-12-17). A 133 GB download whose folder (an external drive) was chosen in the
+// dialog after it had begun stayed in PARTIAL_DIR, on the console's own storage, and filled it at 22.7 GB: the
+// kernel said "failed to allocate ... errno 28" over and over and the download stalled with nothing on the screen.
+// Every MULTI_ROOM_MS the drive of each download in parts is looked at: with less than MULTI_ROOM_MIN free and more
+// than that still to come, the download is paused (what is in stays: "Continuar" once there is room); with less
+// room than it still needs, the screen says so once, at the start rather than at the end.
+#define MULTI_ROOM_MS 10000
+#define MULTI_ROOM_MIN (2LL << 30)
+
+static long long
+multi_room(const char* file) {
+#if defined(__FreeBSD__) || defined(__PROSPERO__)
+  struct statvfs v;
+  return statvfs(file, &v) ? -1 : (long long)v.f_bavail * (long long)v.f_frsize;
+#else
+  (void)file;  // (the tests': no drive)
+  return -1;
+#endif
+}
+
+static void
+multi_room_check(void) {
+  static double look_ms;
+  static int warned[sizeof(multis) / sizeof(*multis)];  // the download each slot said it for
+  const double now = poc_now_ms();
+
+  if(now - look_ms < MULTI_ROOM_MS) {
+    return;
+  }
+  look_ms = now;
+  for(multi_t& m : multis) {
+    download_t* d = m.id ? download_by_id(m.id) : 0;
+    if(!d || d->state != DL_RUNNING || !m.file[0]) {
+      continue;
+    }
+    const long long room = multi_room(m.file);
+    if(room < 0) {
+      continue;
+    }
+    const long long left = m.total > d->received ? m.total - d->received : 0;
+    char free_text[32], left_text[32], said[400];
+    snprintf(free_text, sizeof(free_text), "%.1f GB", room / 1e9);
+    snprintf(left_text, sizeof(left_text), "%.1f GB", left / 1e9);
+    if(room < MULTI_ROOM_MIN && left > room) {
+      POC_LOG("download %d: %s free where its file is (%s), %s still to come: paused", d->id, free_text, m.file,
+              left_text);
+      download_pause(d);
+      if(d->kept) {
+        snprintf(said, sizeof(said),
+                 lang_en() ? LM("Not enough room: the download is paused (%s free, %s still to come). Free some space, then go on with it in Downloads")
+                           : "Sem espaço: a transferência está em pausa (%s livres, faltam %s). Liberta espaço e continua-a em Transferências",
+                 free_text, left_text);
+        bar_notify(said, "arrow-download");
+      }
+      continue;
+    }
+    const int slot = (int)(&m - multis);
+    if(left + MULTI_ROOM_MIN > room && warned[slot] != d->id) {
+      warned[slot] = d->id;
+      POC_LOG("download %d: %s free where its file is (%s), %s still to come: it pauses when the drive is full",
+              d->id, free_text, m.file, left_text);
+      snprintf(said, sizeof(said),
+               lang_en() ? LM("Not enough room for this download: %s free, %s still to come. Free some space or it will pause")
+                         : "Sem espaço para esta transferência: %s livres, faltam %s. Liberta espaço ou ela fica em pausa",
+               free_text, left_text);
+      bar_notify(said, "arrow-download");
+    }
+  }
+}
+
 // A part asked for and not begun in eight seconds (its navigation was lost); and, five seconds after the others
 // began to bring bytes, whether they are worth it.
 static void
 multi_tick(void) {
   const double now = poc_now_ms();
   mem_brake();
+  multi_room_check();
   // 2026-12-07: the downloads bgdl had while the browser was closed (../bgdl/main.c: their maps say "bg") go on
   // by themselves, once the tab shown can ask for their parts (not a private one, not opening a page). Not in two
   // minutes: they are downloads left unfinished as the others, "Continuar" in Downloads.
