@@ -518,6 +518,9 @@ conn_start(job_t* j, int si) {
   curl_easy_setopt(c->e, CURLOPT_URL, j->map.url);
   curl_easy_setopt(c->e, CURLOPT_RANGE, range);
   curl_easy_setopt(c->e, CURLOPT_USERAGENT, agent);
+  if(j->map.cookie[0]) {  // the browser's page's, for a site that knows its visitor by them (Gofile)
+    curl_easy_setopt(c->e, CURLOPT_COOKIE, j->map.cookie);
+  }
   curl_easy_setopt(c->e, CURLOPT_FOLLOWLOCATION, 1L);
   curl_easy_setopt(c->e, CURLOPT_MAXREDIRS, 10L);
   curl_easy_setopt(c->e, CURLOPT_NOSIGNAL, 1L);

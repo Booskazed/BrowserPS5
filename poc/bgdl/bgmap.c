@@ -83,6 +83,8 @@ bg_map_parse(bg_map_t* m, const char* text, const char* partial_dir, const char*
       fine = fine && take(m->name, sizeof(m->name), value);
     } else if(!strcmp(line, "dir")) {
       fine = fine && take(m->dir, sizeof(m->dir), value);
+    } else if(!strcmp(line, "cookie")) {  // (no line breaks: it goes into a request's header as it is)
+      fine = fine && !strchr(value, '\r') && take(m->cookie, sizeof(m->cookie), value);
     }
     if(space) {  // the line as it was
       *space = ' ';

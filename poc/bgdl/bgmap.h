@@ -13,7 +13,7 @@ extern "C" {
 
 #define BG_SEGS 64                  // as the browser's MULTI_SEGS: its maps never have more "miss" lines
 #define BG_MOST (1LL << 50)         // no file is larger (multi_map_load()'s bound)
-#define BG_HEAD 12288               // the map's own lines, kept as they are
+#define BG_HEAD 16384               // the map's own lines, kept as they are (url, ask and cookie: 4096 + 4096 + 2048)
 
 typedef struct bg_seg {
   long long from, to;  // the part: [from, to)
@@ -29,6 +29,7 @@ typedef struct bg_map {
   char url[4096];      // what the parts ask for
   char name[256];
   char dir[512];       // its folder, or "" when the user had not chosen it yet
+  char cookie[2048];   // the page's cookies for its site (main.cpp multi_cookie_take()), or "": sent with each request
   bg_seg_t seg[BG_SEGS];
   int segs;
 } bg_map_t;

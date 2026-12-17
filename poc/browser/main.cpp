@@ -5946,6 +5946,7 @@ typedef struct multi {
   double hold_ms;        // no new connection is asked for before this (after a refusal)
   char file[640];        // the file's name while it is in parts
   char url[4096];
+  char cookie[2048];     // the page's cookies, when its site is the download's (multi_cookie_take()): for bgdl
 } multi_t;
 
 static multi_t multis[4];
@@ -5967,6 +5968,71 @@ multi_of(int id) {
     }
   }
   return 0;
+}
+
+// The page's cookies for bgdl (2026-12-17). bgdl (../bgdl) asks for the parts with its own connections, and a
+// site that knows its visitor by a cookie (Gofile: its "accountToken") gave it the whole file (HTTP 200) instead
+// of a part, so a 133 GB download could not go on in the background ("it may want the browser's cookies"), and
+// in the tab the engine could not keep up with the line (mem_brake()). WebKit's C API gives no cookies; the
+// page's own script does (those it may read: not the HttpOnly ones). They are taken from the tab's page when the
+// download goes in parts or goes on, only when that page's site is the download's (gofile.io and
+// store-eu-par-8.gofile.io), and written into its map ("cookie"), which bgdl sends with each request.
+#if defined(__FreeBSD__) || defined(__PROSPERO__)
+static const char*
+host_site(const char* host) {  // the last two names: "store-eu-par-8.gofile.io" -> "gofile.io"
+  const char* last = strrchr(host, '.');
+  if(!last || last == host) {
+    return host;
+  }
+  for(const char* p = last - 1; p > host; p--) {
+    if(*p == '.') {
+      return p + 1;
+    }
+  }
+  return host;
+}
+
+static void
+multi_cookie_got(WKTypeRef result, WKErrorRef, void* ctx) {
+  static char text[2400];
+  const intptr_t v = (intptr_t)ctx;
+  multi_t* m = &multis[v & 3];
+  const int id = (int)(v >> 2);
+  download_t* d = download_by_id(id);
+
+  if(!d || m->id != id || !result || WKGetTypeID(result) != WKStringGetTypeID()) {
+    return;
+  }
+  text[0] = 0;
+  WKStringGetUTF8CString((WKStringRef)result, text, sizeof(text));
+  char* cookies = strchr(text, '\n');
+  if(!cookies) {
+    return;
+  }
+  *cookies++ = 0;
+  const bool same = text[0] && d->host[0] && !strcmp(host_site(text), host_site(d->host));
+  if(!same || !*cookies || strlen(cookies) >= sizeof(m->cookie) || strchr(cookies, '\r') || strchr(cookies, '\n')) {
+    POC_LOG("download %d: no cookies of the page for bgdl (%s)", id, !same ? "another site's page" : "none, or too long");
+    return;
+  }
+  snprintf(m->cookie, sizeof(m->cookie), "%s", cookies);
+  POC_LOG("download %d: the page's cookies (%zu bytes) kept for bgdl", id, strlen(m->cookie));
+}
+#endif
+
+static void
+multi_cookie_take(multi_t* m) {
+#if defined(__FreeBSD__) || defined(__PROSPERO__)
+  if(!m->id || !multi_page_fine(m->page)) {
+    return;
+  }
+  WKStringRef script = WKStringCreateWithUTF8CString("location.hostname + '\\n' + document.cookie");
+  WKPageEvaluateJavaScriptInMainFrame(m->page, script, (void*)(((intptr_t)m->id << 2) | (intptr_t)(m - multis)),
+                                      multi_cookie_got);
+  WKRelease(script);
+#else
+  (void)m;  // (the tests': no page)
+#endif
 }
 
 // How many connections bring it now (for the list and the log).
@@ -6098,7 +6164,7 @@ multi_map_path(const char* file, char* out, size_t size) {
 // What a set's file has now, as the map's text (malloc'd): the download's own facts and the ranges missing.
 static char*
 multi_map_text(const multi_t* m, const download_t* d) {
-  const size_t size = sizeof(m->url) + sizeof(d->url) + 4096 + MULTI_SEGS * 48;
+  const size_t size = sizeof(m->url) + sizeof(d->url) + sizeof(m->cookie) + 4096 + MULTI_SEGS * 48;
   char* text = (char*)malloc(size);
   long long have = m->total;
 
@@ -6107,6 +6173,9 @@ multi_map_text(const multi_t* m, const download_t* d) {
   }
   size_t n = (size_t)snprintf(text, size, "bps5map 1\ntotal %lld\nfile %s\nname %s\nkind %s\ndir %s\nhost %s\nurl %s\nask %s\n",
                               m->total, m->file, d->name, d->kind, d->chosen ? d->dir : "", d->host, m->url, d->url);
+  if(m->cookie[0]) {  // (for bgdl: multi_cookie_take())
+    n += (size_t)snprintf(text + n, size - n, "cookie %s\n", m->cookie);
+  }
   for(int i = 0; i < m->segs && n + 64 < size; i++) {
     const multi_seg_t* s = &m->seg[i];
     const long long all = s->to - s->from;
@@ -6781,6 +6850,7 @@ multi_progress_of(download_t* d, long long written, long long total) {
     }
     POC_LOG("download %d: %lld bytes, %.2f MB/s alone: up to %d connections, pieces of %lld", d->id, total,
             m->alone / 1e6, MULTI_WORKERS, each);
+    multi_cookie_take(m);
     multi_pump(m);
   }
   if(own->main && own->state == MS_FLOWING) {
@@ -7686,6 +7756,8 @@ multi_map_load(const char* map, download_t* d, multi_t* m) {
       snprintf(m->file, sizeof(m->file), "%s", value);
     } else if(!strcmp(line, "url")) {
       snprintf(m->url, sizeof(m->url), "%s", value);
+    } else if(!strcmp(line, "cookie")) {
+      snprintf(m->cookie, sizeof(m->cookie), "%s", value);
     } else if(!strcmp(line, "miss")) {
       multi_seg_t* s = &m->seg[m->segs < MULTI_SEGS ? m->segs : 0];
       if(m->segs < MULTI_SEGS && sscanf(value, "%lld %lld", &s->from, &s->to) == 2 && s->from >= 0 && s->from < s->to
@@ -8093,6 +8165,7 @@ multi_resume(download_t* d) {
           m->total, m->segs, m->solo ? "by one connection" : "in parts");
   bar_notify(lang_en() ? LM("Going on with the download") : "A continuar a transferência", "arrow-download");
   downloads_changed = true;
+  multi_cookie_take(m);  // (the tab shown: kept only if it is the download's site; the map's stay otherwise)
   multi_pump(m);
   multi_check(m);  // (with nothing missing: it is all in)
   return true;
