@@ -53,6 +53,7 @@ main(void) {
   check(parse(HEAD "seq 2000000000\nend\n") != 0, "a \"seq\" past its end is refused");
   check(parse(HEAD "seq x\nend\n") != 0, "a \"seq\" that is not a number is refused");
   check(!parse(HEAD "miss 1 2\nend\n") && !m.seq, "no \"seq\": not in order");
+  parse(HEAD "miss 100 200\nmiss 500 1000000000\nhave 400\nend\n");  // (the map the next checks go on with)
 
   m.seg[0].got = 100;  // part 0 all in
   m.seg[1].got = 1000;
