@@ -32,6 +32,11 @@ typedef struct bg_map {
   char cookie[2048];   // the page's cookies for its site (main.cpp multi_cookie_take()), or "": sent with each request
   bg_seg_t seg[BG_SEGS];
   int segs;
+  // bgdl writing it in order on its folder's drive (main.c, "seq"): its first seq_at bytes are there, in
+  // "<dir>/.parcial/<the partial's name>.bgdl". The partial and its "miss" lines stay what they were (the
+  // browser goes on from them if bgdl cannot): "seq <seq_at>", a line the browser does not read.
+  int seq;
+  long long seq_at;
 } bg_map_t;
 
 // The map's text read into m. 0: one bgdl may go on with; otherwise why not (a constant string). The partial file

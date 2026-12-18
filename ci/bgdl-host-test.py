@@ -132,8 +132,10 @@ class Case:
         if old:
             os.utime(path, (time.time() - 600, time.time() - 600))
 
-    def start(self):
+    def start(self, seq=False):
         env = dict(os.environ, BGDL_DATA=self.data, BGDL_PORT=str(self.port))
+        if seq:  # written in order into its folder (as on another drive), in pieces of a MiB and 3 bytes
+            env.update(BGDL_SEQ="1", BGDL_SEQ_CHUNK=str((1 << 20) + 3))
         self.err = open(os.path.join(self.root, "stderr.txt"), "w")
         return subprocess.Popen([BGDL], env=env, stderr=self.err, stdout=self.err)
 
@@ -169,8 +171,8 @@ class Case:
                 and int(have.group(1)) == SIZE - sum(b - a for a, b in missing)), missing
 
 
-def run(case, timeout=60):
-    p = case.start()
+def run(case, timeout=60, seq=False):
+    p = case.start(seq)
     try:
         return p.wait(timeout)
     except subprocess.TimeoutExpired:
@@ -333,6 +335,58 @@ def main():
     final = os.path.join(c.dest, NAME)
     check(code == 0 and os.path.exists(final) and c.file_bytes(final) == DATA, "9: the new bgdl ends it, byte for byte (%s)" % code)
     check("a bgdl before was running" in c.log(), "9: the new bgdl says it took over")
+
+    # 10. Its folder on another drive (2026-12-18: a 197 GB download filled the console's drive): written in order
+    #     there, what the partial has copied from it, what it misses brought in pieces; then renamed into its
+    #     folder, the partial, its map and the hidden folder gone.
+    c = Case(server, [(3 * MiB + 17, 9 * MiB), (20 * MiB, 33 * MiB + 5), (40 * MiB, SIZE)])
+    c.ask()
+    code = run(c, seq=True)
+    final = os.path.join(c.dest, NAME)
+    near = os.path.join(c.dest, ".parcial")
+    check(code == 0, "10: in order: bgdl ends by itself (%s)" % code)
+    check(os.path.exists(final) and c.file_bytes(final) == DATA, "10: in order: the file in its folder is the server's, byte for byte")
+    check(not os.path.exists(c.map) and not os.path.exists(c.file) and not os.path.exists(near),
+          "10: in order: its partial, its map and the hidden folder are gone")
+    check("written in order into" in c.log() and "Téléchargement terminé" in c.log(), "10: in order: said, and the screen told")
+
+    # 11. In order, "stop" in the middle: the map says how far ("seq"), its "miss" lines and its partial are as they
+    #     were, the file on the drive has exactly that much, the server's; a second bgdl goes on from there.
+    server.mode = "slow"
+    c = Case(server, [(1 * MiB, SIZE)])
+    before = open(c.file, "rb").read()
+    c.ask()
+    p = c.start(seq=True)
+    for _ in range(100):
+        if "go on" in c.log():
+            break
+        time.sleep(0.1)
+    time.sleep(3.0)
+    with socket.create_connection(("127.0.0.1", c.port), timeout=10) as s:
+        s.sendall(b"stop\n")
+        answer = s.recv(64)
+    try:
+        code = p.wait(10)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        code = None
+    check(answer == b"stopped 1\n" and code == 0, "11: in order: \"stop\" answered and bgdl leaves (%r, %s)" % (answer, code))
+    text = c.map_text() or ""
+    at = re.search(r"^seq (\d+)$", text, re.M)
+    at = int(at.group(1)) if at else -1
+    fine, missing = c.map_truthful()
+    check(fine and missing == [(1 * MiB, SIZE)] and open(c.file, "rb").read() == before,
+          "11: in order: its partial and its \"miss\" lines are as they were")
+    seq_file = os.path.join(c.dest, ".parcial", "7-1700000000.bgdl")
+    got = open(seq_file, "rb").read() if os.path.exists(seq_file) else b""
+    check(1 * MiB < at < SIZE and got == DATA[:at], "11: in order: \"seq %d\", and the file on the drive has exactly that, the server's" % at)
+    server.mode = "ok"
+    c.ask()
+    code = run(c, seq=True)
+    final = os.path.join(c.dest, NAME)
+    check(code == 0 and os.path.exists(final) and c.file_bytes(final) == DATA and not os.path.exists(c.file),
+          "11: in order: a second bgdl ends it, byte for byte (%s)" % code)
+    check(("from %d " % at) in c.log(), "11: in order: it went on from where it was")
 
     server.shutdown()
     print("bgdl-host-test: %s" % ("all passed" if not failures else "%d FAILED" % failures))

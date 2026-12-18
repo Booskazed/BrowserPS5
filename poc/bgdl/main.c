@@ -59,6 +59,7 @@ along with this program; see the file COPYING. If not, see
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 
 #include <curl/curl.h>
 
@@ -83,9 +84,32 @@ along with this program; see the file COPYING. If not, see
 #define WAIT_MS    30000          // for the browser's processes to be gone
 #define LOOK_MS    200
 #define HARD_MOST  3              // refusals in a row (403, no ranges...) with no byte between: left to the browser
+#define ROOM_SPARE (1LL << 30)    // what a drive keeps free besides what a download still needs (room_for())
+
+// In order on its folder's drive (2026-12-18). The browser's partial is in its own folder on the console's drive
+// (/user/homebrew/browserps5-rn/data/partial), and a download for an external drive was all in there first, then
+// copied (133 GB: a quarter of an hour more), and one larger than the room there (197 GB, 16 GB free) filled the
+// console's drive and stopped. Written there at their places instead, the parts would go far apart on an exFAT
+// drive, which fills what is between with zeros first (TorBox for PS5 met it: 2026-12-06). So a download whose
+// folder is on another drive is written there in order, from its start, into "<dir>/.parcial/<N-T>.bgdl" (not a
+// ".part" one: the browser's partial_clean() leaves it alone): what the partial already has is copied from it,
+// what it misses comes in pieces of SEQ_CHUNK, several at once, each held until the bytes before it are written
+// (SEQ_SLOTS of them at most: 512 MiB). The map says how far it is ("seq"); the partial and its "miss" lines stay
+// as they were, for the browser to go on from if bgdl cannot. All in: the file is renamed into its folder (the
+// same drive) and the partial removed.
+#define SEQ_SLOTS  8
+#define SEQ_STEP   (8LL << 20)    // what is written (or copied from the partial) at once
+static long long seq_chunk = 64LL << 20;
 
 enum { J_RUN, J_DONE, J_LEFT };
-enum { T_START, T_DONE, T_KEPT, T_LEFT, T_DISK, T_STILL, T_COUNT };
+enum { T_START, T_DONE, T_KEPT, T_LEFT, T_DISK, T_STILL, T_ROOM, T_COUNT };
+
+typedef struct chunk {  // a piece asked for in order (seq): [from, to), got bytes of it held, written of them out
+  long long from, to, got, written;
+  char* buf;
+  int conn;             // its connection's index, or -1
+  int used;
+} chunk_t;
 
 typedef struct job {
   bg_map_t map;
@@ -103,12 +127,19 @@ typedef struct job {
   long long had;   // what its file had at the start
   long long said;  // and at the last line of the log
   double said_ms;
+  int seq;               // written in order into seq_path (another drive): see SEQ_SLOTS
+  int sfd;
+  char seq_path[1200];
+  long long cursor;      // its first bytes there
+  long long next;        // the first byte no chunk has yet
+  chunk_t ck[SEQ_SLOTS];
 } job_t;
 
 typedef struct conn {
   CURL* e;
   job_t* job;      // 0: free
   int seg;
+  int ck;          // its chunk (seq), or -1
   char* hold;
   size_t fill;     // bytes held, from its part's from + got
   int checked, fine, capped, broke;
@@ -172,25 +203,29 @@ static const char* const texts[4][T_COUNT] = {
    "Download complete: %s (open BrowserPS5 to put it in its folder)",
    "%s: goes on when BrowserPS5 is opened",
    "%s: paused, the drive could not be written",
-   "%s: still downloading in the background (%d %%)"},
+   "%s: still downloading in the background (%d %%)",
+   "%s: paused, not enough room on the drive"},
   {"BrowserPS5 : %d téléchargement(s) continue(nt) en arrière-plan",
    "Téléchargement terminé : %s",
    "Téléchargement terminé : %s (ouvre BrowserPS5 pour le ranger)",
    "%s : reprendra à l'ouverture de BrowserPS5",
    "%s : en pause, impossible d'écrire sur le disque",
-   "%s : toujours en téléchargement en arrière-plan (%d %%)"},
+   "%s : toujours en téléchargement en arrière-plan (%d %%)",
+   "%s : en pause, pas assez de place sur le disque"},
   {"BrowserPS5: %d transferência(s) a continuar em segundo plano",
    "Transferência concluída: %s",
    "Transferência concluída: %s (abre o BrowserPS5 para a guardar na pasta)",
    "%s: continua quando abrires o BrowserPS5",
    "%s: em pausa, não foi possível escrever no disco",
-   "%s: continua a transferir em segundo plano (%d %%)"},
+   "%s: continua a transferir em segundo plano (%d %%)",
+   "%s: em pausa, não há espaço suficiente no disco"},
   {"BrowserPS5: %d descarga(s) siguen en segundo plano",
    "Descarga completada: %s",
    "Descarga completada: %s (abre BrowserPS5 para guardarla en su carpeta)",
    "%s: seguirá al abrir BrowserPS5",
    "%s: en pausa, no se pudo escribir en el disco",
-   "%s: sigue descargándose en segundo plano (%d %%)"},
+   "%s: sigue descargándose en segundo plano (%d %%)",
+   "%s: en pausa, no hay espacio suficiente en el disco"},
 };
 
 static void
@@ -290,7 +325,13 @@ static int
 save_map(job_t* j) {
   static char text[BG_HEAD + BG_SEGS * 48 + 256];
 
-  if(j->fd >= 0 && fsync(j->fd)) {
+  if(j->seq && j->sfd >= 0) {  // (its partial is only read)
+    if(fsync(j->sfd)) {
+      say("%s: its file on its drive could not be synced (%s): its map stays as it was", j->map.name, strerror(errno));
+      return 0;
+    }
+    j->map.seq_at = j->cursor;
+  } else if(j->fd >= 0 && fsync(j->fd)) {
     say("%s: its file could not be synced (%s): its map stays as it was", j->map.name, strerror(errno));
     return 0;
   }
@@ -424,7 +465,7 @@ on_body(char* data, size_t size, size_t count, void* arg) {
   conn_t* c = (conn_t*)arg;
   job_t* j = c->job;
   const size_t n = size * count;
-  bg_seg_t* s = &j->map.seg[c->seg];
+  bg_seg_t* s = c->ck < 0 ? &j->map.seg[c->seg] : 0;
 
   if(!c->checked) {
     c->checked = 1;
@@ -435,6 +476,24 @@ on_body(char* data, size_t size, size_t count, void* arg) {
   }
   if(!c->fine) {
     return 0;
+  }
+  if(c->ck >= 0) {  // (seq) into its chunk, held until the bytes before it are written (seq_advance())
+    chunk_t* k = &j->ck[c->ck];
+    const long long left = k->to - k->from - k->got;
+    size_t take = n;
+    if((long long)take >= left) {
+      take = (size_t)left;
+      c->capped = 1;
+    }
+    memcpy(k->buf + k->got, data, take);
+    k->got += (long long)take;
+    j->bytes_ms = now_ms();
+    j->hard = 0;
+    if(j->trouble) {
+      j->trouble = 0;
+      say("%s: bytes again, %.0f s later", j->map.name, (j->bytes_ms - j->trouble_ms) / 1e3);
+    }
+    return c->capped ? 0 : n;
   }
   const long long room = s->to - s->reach;  // (its part may have been cut since: bg_split())
   size_t take = n;
@@ -487,10 +546,12 @@ trouble(job_t* j) {
 }
 
 
+// A connection for the part si, or (ck >= 0, seq) for the chunk ck.
 static int
-conn_start(job_t* j, int si) {
+conn_start(job_t* j, int si, int ck) {
   conn_t* c = 0;
-  bg_seg_t* s = &j->map.seg[si];
+  bg_seg_t* s = ck < 0 ? &j->map.seg[si] : 0;
+  chunk_t* k = ck >= 0 ? &j->ck[ck] : 0;
   char range[64];
 
   for(int i = 0; i < CONNS && !c; i++) {
@@ -500,9 +561,9 @@ conn_start(job_t* j, int si) {
     return 0;
   }
   memset(c, 0, sizeof(*c));
-  c->hold = (char*)malloc(HOLD);
+  c->hold = k ? 0 : (char*)malloc(HOLD);
   c->e = curl_easy_init();
-  if(!c->hold || !c->e) {
+  if((!k && !c->hold) || !c->e) {
     free(c->hold);
     if(c->e) {
       curl_easy_cleanup(c->e);
@@ -512,9 +573,15 @@ conn_start(job_t* j, int si) {
   }
   c->job = j;
   c->seg = si;
-  c->asked = s->reach = s->from + s->got;
+  c->ck = ck;
+  if(k) {
+    c->asked = k->from + k->got;
+    snprintf(range, sizeof(range), "%lld-%lld", c->asked, k->to - 1);
+  } else {
+    c->asked = s->reach = s->from + s->got;
+    snprintf(range, sizeof(range), "%lld-%lld", c->asked, s->to - 1);
+  }
   c->cr_from = c->cr_total = c->length = -1;
-  snprintf(range, sizeof(range), "%lld-%lld", c->asked, s->to - 1);
   curl_easy_setopt(c->e, CURLOPT_URL, j->map.url);
   curl_easy_setopt(c->e, CURLOPT_RANGE, range);
   curl_easy_setopt(c->e, CURLOPT_USERAGENT, agent);
@@ -545,7 +612,11 @@ conn_start(job_t* j, int si) {
     memset(c, 0, sizeof(*c));
     return 0;
   }
-  s->conn = (int)(c - conns);
+  if(k) {
+    k->conn = (int)(c - conns);
+  } else {
+    s->conn = (int)(c - conns);
+  }
   j->active++;
   return 1;
 }
@@ -555,16 +626,88 @@ conn_start(job_t* j, int si) {
 static int
 conn_drop(conn_t* c) {
   job_t* j = c->job;
-  bg_seg_t* s = &j->map.seg[c->seg];
-  const int written = c->broke ? 0 : flush(c);
+  int written = 1;
 
+  if(c->ck >= 0) {  // (seq: its bytes stay in its chunk)
+    j->ck[c->ck].conn = -1;
+  } else {
+    bg_seg_t* s = &j->map.seg[c->seg];
+    written = c->broke ? 0 : flush(c);
+    s->conn = -1;
+    s->reach = s->from + s->got;
+  }
   curl_multi_remove_handle(multi, c->e);
   curl_easy_cleanup(c->e);
   free(c->hold);
-  s->conn = -1;
-  s->reach = s->from + s->got;
   j->active--;
   return written;
+}
+
+
+// (seq) Every chunk's memory given back.
+static void
+seq_free(job_t* j) {
+  for(int i = 0; i < SEQ_SLOTS; i++) {
+    free(j->ck[i].buf);
+    memset(&j->ck[i], 0, sizeof(j->ck[i]));
+    j->ck[i].conn = -1;
+  }
+}
+
+
+// (seq) Is the byte at x missing from the partial? *end: where that stops (a missing range's end, the ranges that
+// touch made one), or else where the next missing range begins (the total when none does).
+static int
+miss_at(const job_t* j, long long x, long long* end) {
+  const bg_map_t* m = &j->map;
+  long long e = -1, next = m->total;
+
+  for(int i = 0; i < m->segs; i++) {
+    if(m->seg[i].from <= x && x < m->seg[i].to) {
+      e = m->seg[i].to;
+    } else if(m->seg[i].from > x && m->seg[i].from < next) {
+      next = m->seg[i].from;
+    }
+  }
+  if(e < 0) {
+    *end = next;
+    return 0;
+  }
+  for(int again = 1; again;) {  // (ranges that touch)
+    again = 0;
+    for(int i = 0; i < m->segs; i++) {
+      if(m->seg[i].from <= e && m->seg[i].to > e) {
+        e = m->seg[i].to;
+        again = 1;
+      }
+    }
+  }
+  *end = e;
+  return 1;
+}
+
+
+// What it has: its partial's bytes (all but its "miss" lines), or (seq) what is on its drive, what its chunks hold
+// and what its partial has after that.
+static long long
+job_have(const job_t* j) {
+  const bg_map_t* m = &j->map;
+
+  if(!j->seq) {
+    return m->total - bg_map_missing(m);
+  }
+  long long have = j->cursor;
+  for(long long x = j->cursor, end; x < m->total; x = end) {
+    if(!miss_at(j, x, &end)) {
+      have += end - x;
+    }
+  }
+  for(int i = 0; i < SEQ_SLOTS; i++) {
+    if(j->ck[i].used) {
+      have += j->ck[i].got - j->ck[i].written;
+    }
+  }
+  return have;
 }
 
 
@@ -577,13 +720,20 @@ job_leave(job_t* j, int what, const char* why) {
     }
   }
   save_map(j);
+  const long long have = job_have(j);
   if(j->fd >= 0) {
     close(j->fd);
     j->fd = -1;
   }
+  if(j->seq) {
+    if(j->sfd >= 0) {
+      close(j->sfd);
+      j->sfd = -1;
+    }
+    seq_free(j);
+  }
   j->state = J_LEFT;
-  say("%s: left to the browser: %s (%lld of %lld bytes in)", j->map.name, why, j->map.total - bg_map_missing(&j->map),
-      j->map.total);
+  say("%s: left to the browser: %s (%lld of %lld bytes in)", j->map.name, why, have, j->map.total);
   tell(what, j->map.name);
 }
 
@@ -661,10 +811,209 @@ job_finish(job_t* j) {
 }
 
 
+// (seq) The rest of a read or a write, at its place.
+static int
+pread_all(int fd, char* to, long long n, long long at) {
+  for(long long done = 0; done < n;) {
+    const ssize_t r = pread(fd, to + done, (size_t)(n - done), (off_t)(at + done));
+    if(r < 0 && errno == EINTR) {
+      continue;
+    }
+    if(r <= 0) {
+      if(!r) {
+        errno = EIO;  // (shorter than its map says)
+      }
+      return 0;
+    }
+    done += r;
+  }
+  return 1;
+}
+
+static int
+pwrite_all(int fd, const char* from, long long n, long long at) {
+  for(long long done = 0; done < n;) {
+    const ssize_t w = pwrite(fd, from + done, (size_t)(n - done), (off_t)(at + done));
+    if(w < 0 && errno == EINTR) {
+      continue;
+    }
+    if(w <= 0) {
+      if(!w) {
+        errno = EIO;
+      }
+      return 0;
+    }
+    done += w;
+  }
+  return 1;
+}
+
+
+// (seq) Every byte is on its drive: the file into its folder there, its partial and map gone.
+static void
+seq_finish(job_t* j) {
+  bg_map_t* m = &j->map;
+  struct stat st;
+  char to[1200];
+
+  const int synced = !fsync(j->sfd);
+  const int whole = !fstat(j->sfd, &st) && st.st_size == m->total;
+  close(j->sfd);
+  j->sfd = -1;
+  seq_free(j);
+  if(!synced || !whole || !bg_unique_path(m->dir, m->name, to, sizeof(to), taken) || rename(j->seq_path, to)) {
+    const int err = errno;
+    j->state = J_LEFT;
+    save_map(j);
+    say("%s: all in on its drive (%s), but %s: left to the browser", m->name, j->seq_path,
+        !synced ? "not synced" : !whole ? "not the size it should be" : strerror(err));
+    tell(T_LEFT, m->name);
+    return;
+  }
+  close(j->fd);
+  j->fd = -1;
+  unlink(m->file);
+  unlink(j->path);
+  char near[1200];
+  snprintf(near, sizeof(near), "%s", j->seq_path);
+  char* slash = strrchr(near, '/');
+  if(slash) {
+    *slash = 0;
+    rmdir(near);  // (only when it was the last file in it)
+  }
+  j->state = J_DONE;
+  say("%s: all in: %s (%lld bytes, written in order on its drive)", m->name, to, m->total);
+  tell(T_DONE, m->name);
+}
+
+
+// (seq) The next bytes in order onto its drive: from its partial where it has them, from the chunk there
+// otherwise (once it holds SEQ_STEP of them, or all of its own). 1: something was done (more may be waiting).
+static int
+seq_advance(job_t* j) {
+  static char* copy;
+  long long end;
+
+  if(!j->seq || j->state != J_RUN) {
+    return 0;
+  }
+  if(j->cursor >= j->map.total) {
+    if(!j->active) {
+      seq_finish(j);
+    }
+    return 0;
+  }
+  if(!miss_at(j, j->cursor, &end)) {  // its partial has it
+    const long long n = end - j->cursor < SEQ_STEP ? end - j->cursor : SEQ_STEP;
+    if(!copy && !(copy = (char*)malloc(SEQ_STEP))) {
+      return 0;
+    }
+    if(!pread_all(j->fd, copy, n, j->cursor)) {
+      char why[160];
+      snprintf(why, sizeof(why), "its partial could not be read at %lld (%s)", j->cursor, strerror(errno));
+      job_leave(j, T_LEFT, why);
+      return 0;
+    }
+    if(!pwrite_all(j->sfd, copy, n, j->cursor)) {
+      char why[160];
+      snprintf(why, sizeof(why), "its file on its drive could not be written (%s)", strerror(errno));
+      job_leave(j, T_DISK, why);
+      return 0;
+    }
+    j->cursor += n;
+    return 1;
+  }
+  for(int i = 0; i < SEQ_SLOTS; i++) {
+    chunk_t* k = &j->ck[i];
+    if(!k->used || k->from + k->written != j->cursor) {
+      continue;
+    }
+    const long long size = k->to - k->from, held = k->got - k->written;
+    if(held < SEQ_STEP && k->got < size) {
+      return 0;
+    }
+    const long long n = held < SEQ_STEP ? held : SEQ_STEP;
+    if(!pwrite_all(j->sfd, k->buf + k->written, n, j->cursor)) {
+      char why[160];
+      snprintf(why, sizeof(why), "its file on its drive could not be written (%s)", strerror(errno));
+      job_leave(j, T_DISK, why);
+      return 0;
+    }
+    k->written += n;
+    j->cursor += n;
+    if(k->written == size) {
+      free(k->buf);
+      memset(k, 0, sizeof(*k));
+      k->conn = -1;
+    }
+    return 1;
+  }
+  return 0;
+}
+
+
+// (seq) Connections for the chunks: one whose connection ended first (the earliest), then new ones, in order.
+static void
+seq_pump(job_t* j) {
+  const double now = now_ms();
+  int started = 0;
+
+  while(j->state == J_RUN && j->active < j->limit && now >= j->hold_ms && !(j->trouble && (j->active || started))) {
+    int pick = -1, free_one = -1;
+    for(int i = 0; i < SEQ_SLOTS; i++) {
+      const chunk_t* k = &j->ck[i];
+      if(!k->used) {
+        free_one = free_one < 0 ? i : free_one;
+      } else if(k->conn < 0 && k->got < k->to - k->from && (pick < 0 || k->from < j->ck[pick].from)) {
+        pick = i;
+      }
+    }
+    if(pick < 0 && free_one >= 0 && j->next < j->map.total) {
+      long long a = j->next, b;
+      if(!miss_at(j, a, &b)) {  // its partial has it: the next missing byte
+        a = b;
+        if(a >= j->map.total || !miss_at(j, a, &b)) {
+          j->next = j->map.total;
+          break;
+        }
+      }
+      if(b - a > seq_chunk) {
+        b = a + seq_chunk;
+      }
+      chunk_t* k = &j->ck[free_one];
+      memset(k, 0, sizeof(*k));
+      k->buf = (char*)malloc((size_t)(b - a));
+      if(!k->buf) {
+        k->conn = -1;
+        j->hold_ms = now + 5000;
+        break;
+      }
+      k->from = a;
+      k->to = b;
+      k->conn = -1;
+      k->used = 1;
+      j->next = b;
+      pick = free_one;
+    }
+    if(pick < 0) {
+      break;
+    }
+    if(!conn_start(j, -1, pick)) {
+      if(!j->active) {
+        j->hold_ms = now + 5000;
+      }
+      break;
+    }
+    started++;
+  }
+}
+
+
 static void
 conn_end(conn_t* c, CURLcode result) {
   job_t* j = c->job;
-  bg_seg_t* s = &j->map.seg[c->seg];
+  const int ck = c->ck;
+  bg_seg_t* s = ck < 0 ? &j->map.seg[c->seg] : 0;
   long code = 0;
 
   curl_easy_getinfo(c->e, CURLINFO_RESPONSE_CODE, &code);
@@ -681,7 +1030,9 @@ conn_end(conn_t* c, CURLcode result) {
     snprintf(why, sizeof(why), "%s", c->why);
   }
   memset(c, 0, sizeof(*c));
-  const int all = s->got >= s->to - s->from;
+  const chunk_t* k = ck >= 0 ? &j->ck[ck] : 0;
+  const long long from = k ? k->from : s->from, to = k ? k->to : s->to, got = k ? k->got : s->got;
+  const int all = got >= to - from;
   if(broke) {
     job_leave(j, T_DISK, why);
     return;
@@ -695,7 +1046,7 @@ conn_end(conn_t* c, CURLcode result) {
     }
     j->hard = hard ? j->hard + 1 : 0;
     trouble(j);
-    say("%s: a connection ended at %lld of its part [%lld, %lld): %s", j->map.name, s->from + s->got, s->from, s->to,
+    say("%s: a connection ended at %lld of its part [%lld, %lld): %s", j->map.name, from + got, from, to,
         why[0] ? why : result != CURLE_OK ? curl_easy_strerror(result) : "the server closed it early");
   } else if(!capped && result != CURLE_OK) {
     say("%s: a part is in (%s after it)", j->map.name, curl_easy_strerror(result));
@@ -703,7 +1054,11 @@ conn_end(conn_t* c, CURLcode result) {
   if(j->state != J_RUN || j->active) {
     return;
   }
-  if(bg_map_done(&j->map)) {
+  if(j->seq) {  // (all in: seq_advance() ends it)
+    if(j->hard >= HARD_MOST) {
+      job_leave(j, T_LEFT, "the server refuses it here (it may want the browser's cookies)");
+    }
+  } else if(bg_map_done(&j->map)) {
     job_finish(j);
   } else if(j->hard >= HARD_MOST) {
     job_leave(j, T_LEFT, "the server refuses it here (it may want the browser's cookies)");
@@ -716,6 +1071,10 @@ pump(job_t* j) {
   const double now = now_ms();
   int started = 0;
 
+  if(j->seq) {
+    seq_pump(j);
+    return;
+  }
   while(j->state == J_RUN && j->active < j->limit && now >= j->hold_ms && !(j->trouble && (j->active || started))) {
     int si = bg_free_seg(&j->map);
     if(si < 0) {
@@ -724,7 +1083,7 @@ pump(job_t* j) {
     if(si < 0) {
       break;
     }
-    if(!conn_start(j, si)) {
+    if(!conn_start(j, si, -1)) {
       if(!j->active) {
         j->hold_ms = now + 5000;
       }
@@ -750,10 +1109,16 @@ stop_all(void) {
     job_t* j = &jobs[i];
     if(j->state == J_RUN) {
       saved += save_map(j);
+      const long long have = job_have(j);
       close(j->fd);
       j->fd = -1;
+      if(j->seq) {
+        close(j->sfd);
+        j->sfd = -1;
+        seq_free(j);
+      }
       j->state = J_LEFT;
-      say("%s: handed back with %lld of %lld bytes in", j->map.name, j->map.total - bg_map_missing(&j->map), j->map.total);
+      say("%s: handed back with %lld of %lld bytes in", j->map.name, have, j->map.total);
     }
   }
   return saved;
@@ -824,7 +1189,7 @@ control(void) {
     for(int i = 0; i < job_count; i++) {
       const job_t* j = &jobs[i];
       if(j->state == J_RUN) {
-        const long long have = j->map.total - bg_map_missing(&j->map);
+        const long long have = job_have(j);
         tell(T_STILL, j->map.name, j->map.total > 0 ? (int)(100 * have / j->map.total) : 0);
       }
     }
@@ -836,7 +1201,7 @@ control(void) {
     for(int i = 0; i < job_count && at < sizeof(text) - 400; i++) {
       const job_t* j = &jobs[i];
       at += (size_t)snprintf(text + at, sizeof(text) - at, "%s\t%d\t%lld\t%lld\t%d\n", j->map.name, j->state,
-                             j->map.total - bg_map_missing(&j->map), j->map.total, j->active);
+                             job_have(j), j->map.total, j->active);
     }
     at += (size_t)snprintf(text + at, sizeof(text) - at, "end\n");
     if(send(s, text, at, 0) < 0) {
@@ -937,7 +1302,7 @@ job_load(const char* path) {
   const char* why = 0;
 
   memset(j, 0, sizeof(*j));
-  j->fd = -1;
+  j->fd = j->sfd = -1;
   char* text = read_text(path, 64 << 10);  // (the browser's own bound: multi_map_load())
   why = text ? bg_map_parse(&j->map, text, partial_dir, BGDL_NEAR) : "it could not be read";
   free(text);
@@ -960,9 +1325,105 @@ job_load(const char* path) {
   j->limit = WORKERS;
   j->had = j->said = j->map.total - bg_map_missing(&j->map);
   j->bytes_ms = j->said_ms = now_ms();
-  say("%s: %lld of %lld bytes in, %d range(s) missing, into %s", j->map.name, j->had, j->map.total, j->map.segs,
-      j->map.dir[0] ? j->map.dir : "(its folder is still to be chosen)");
+  say("%s: %lld of %lld bytes in, %d range(s) missing, into %s, %s", j->map.name, j->had, j->map.total, j->map.segs,
+      j->map.dir[0] ? j->map.dir : "(its folder is still to be chosen)",
+      j->map.cookie[0] ? "with the page's cookies" : "with no cookies");
+  for(int i = 0; i < SEQ_SLOTS; i++) {
+    j->ck[i].conn = -1;
+  }
   job_count++;
+}
+
+
+// The room on the drive of path, in bytes (-1: not known).
+static long long
+room_at(const char* path) {
+  struct statvfs v;
+  return statvfs(path, &v) ? -1 : (long long)v.f_bavail * (long long)v.f_frsize;
+}
+
+
+// Is its folder on another drive than its partial (an external one), to be written in order there? On the PC's
+// tests, BGDL_SEQ says so.
+static int
+seq_wanted(const job_t* j) {
+  struct stat a, b;
+
+  if(!j->map.dir[0]) {
+    return 0;
+  }
+#ifdef BGDL_HOST
+  if(getenv("BGDL_SEQ")) {
+    return 1;
+  }
+#endif
+  return !strncmp(j->map.dir, "/mnt/", 5) && !stat(j->map.dir, &a) && !fstat(j->fd, &b) && a.st_dev != b.st_dev;
+}
+
+
+// Once the browser is gone: each download written in order on its folder's drive when that is another one, and
+// only when the drive it is written on has room for what it still needs (the console's drive filled: 2026-12-18).
+static void
+jobs_prepare(void) {
+  for(int i = 0; i < job_count; i++) {
+    job_t* j = &jobs[i];
+    bg_map_t* m = &j->map;
+    char why[200];
+    if(j->state != J_RUN) {
+      continue;
+    }
+    if(m->dir[0]) {
+      mkdirs(m->dir);
+    }
+    if(!seq_wanted(j)) {
+      char where[640];
+      snprintf(where, sizeof(where), "%s", m->file);
+      char* slash = strrchr(where, '/');
+      if(slash) {
+        *slash = 0;
+      }
+      const long long room = room_at(where), need = bg_map_missing(m);
+      if(room >= 0 && room < need + ROOM_SPARE) {
+        snprintf(why, sizeof(why), "not enough room for it (%lld MB free, %lld MB still to come)", room >> 20, need >> 20);
+        job_leave(j, T_ROOM, why);
+      }
+      continue;
+    }
+    // "<dir>/.parcial/<N-T>.bgdl", from "N-T.part.multi"
+    const char* base = strrchr(m->file, '/');
+    base = base ? base + 1 : m->file;
+    char near[600];
+    snprintf(near, sizeof(near), "%s/" BGDL_NEAR, m->dir);
+    mkdirs(near);
+    snprintf(j->seq_path, sizeof(j->seq_path), "%s/%.*s.bgdl", near, (int)(strlen(base) - strlen(".part.multi")), base);
+    long long at = m->seq ? m->seq_at : 0;
+    j->sfd = open(j->seq_path, O_RDWR | O_CREAT, 0644);
+    struct stat st;
+    if(j->sfd >= 0 && !fstat(j->sfd, &st) && st.st_size < at) {
+      say("%s: its file on its drive has %lld bytes, its map said %lld: from its start again", m->name,
+          (long long)st.st_size, at);
+      at = 0;
+    }
+    if(j->sfd < 0 || ftruncate(j->sfd, at)) {
+      snprintf(why, sizeof(why), "its file on its drive could not be made (%s)", strerror(errno));
+      if(j->sfd >= 0) {
+        close(j->sfd);
+        j->sfd = -1;
+      }
+      job_leave(j, T_DISK, why);
+      continue;
+    }
+    const long long room = room_at(m->dir), need = m->total - at;
+    j->seq = m->seq = 1;
+    j->cursor = j->next = m->seq_at = at;
+    if(room >= 0 && room < need + ROOM_SPARE) {
+      snprintf(why, sizeof(why), "not enough room on its drive (%lld MB free, %lld MB still to write)", room >> 20,
+               need >> 20);
+      job_leave(j, T_ROOM, why);
+      continue;
+    }
+    say("%s: written in order into %s, from %lld (%lld MB free there)", m->name, j->seq_path, at, room >> 20);
+  }
 }
 
 
@@ -1043,7 +1504,7 @@ say_progress(void) {
     if(j->state != J_RUN) {
       continue;
     }
-    const long long have = j->map.total - bg_map_missing(&j->map);
+    const long long have = job_have(j);
     const double rate = now > j->said_ms ? (double)(have - j->said) / ((now - j->said_ms) / 1e3) : 0;
     say("%s: %lld of %lld bytes in (%.1f %%), %.2f MB/s, %d connection(s)", j->map.name, have, j->map.total,
         100.0 * (double)have / (double)j->map.total, rate / 1e6, j->active);
@@ -1067,6 +1528,9 @@ main(void) {
   }
   if(getenv("BGDL_PORT")) {
     port = atoi(getenv("BGDL_PORT"));
+  }
+  if(getenv("BGDL_SEQ_CHUNK")) {  // (smaller pieces for the test's small file)
+    seq_chunk = atoll(getenv("BGDL_SEQ_CHUNK"));
   }
 #else
   snprintf(ca_bundle, sizeof(ca_bundle), "%s", CA_BUNDLE);
@@ -1121,16 +1585,26 @@ main(void) {
     }
     leave(1);
   }
-  say("the browser's processes are gone: %d download(s) go on", job_count);
-  tell(T_START, job_count);
+  jobs_prepare();
+  int going = 0;
+  for(int i = 0; i < job_count; i++) {
+    going += jobs[i].state == J_RUN;
+  }
+  say("the browser's processes are gone: %d download(s) go on", going);
+  if(going) {
+    tell(T_START, going);
+  }
 
   double saved_ms = now_ms(), said_ms = now_ms();
   for(;;) {
-    int running = 0;
+    int running = 0, busy = 0;
     for(int i = 0; i < job_count; i++) {
       job_t* j = &jobs[i];
-      if(j->state == J_RUN && !j->active && bg_map_done(&j->map)) {
+      if(j->state == J_RUN && !j->seq && !j->active && bg_map_done(&j->map)) {
         job_finish(j);
+      }
+      for(int k = 0; k < 4 && seq_advance(j); k++) {  // (a few steps, then the connections again)
+        busy = 1;
       }
       if(j->state == J_RUN) {
         pump(j);
@@ -1142,7 +1616,7 @@ main(void) {
     }
     struct curl_waitfd extra = {listen_fd, CURL_WAIT_POLLIN, 0};
     int ready = 0;
-    curl_multi_poll(multi, &extra, 1, 1000, &ready);
+    curl_multi_poll(multi, &extra, 1, busy ? 0 : 1000, &ready);
     if(extra.revents & CURL_WAIT_POLLIN) {
       control();
     }

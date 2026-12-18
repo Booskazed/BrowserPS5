@@ -71,6 +71,13 @@ bg_map_parse(bg_map_t* m, const char* text, const char* partial_dir, const char*
     if(!strcmp(line, "have") || !strcmp(line, "bg")) {  // (written again from the parts)
       continue;
     }
+    if(!strcmp(line, "seq")) {  // (written again: bg_map_text())
+      char* rest = 0;
+      m->seq_at = strtoll(value, &rest, 10);
+      m->seq = 1;
+      fine = fine && rest != value && !*rest && m->seq_at >= 0;
+      continue;
+    }
     if(!strcmp(line, "total")) {
       char* rest = 0;
       m->total = strtoll(value, &rest, 10);
@@ -103,7 +110,7 @@ bg_map_parse(bg_map_t* m, const char* text, const char* partial_dir, const char*
   if(!ended) {
     return "it is not whole";
   }
-  if(m->total <= 0 || m->total > BG_MOST || missing > m->total) {
+  if(m->total <= 0 || m->total > BG_MOST || missing > m->total || m->seq_at > m->total) {
     return "its size is not right";
   }
   for(int i = 0; i < m->segs; i++) {
@@ -142,6 +149,13 @@ bg_map_text(const bg_map_t* m, char* out, size_t size) {
     return 0;
   }
   n = (size_t)w;
+  if(m->seq) {
+    w = snprintf(out + n, size - n, "seq %lld\n", m->seq_at);
+    if(w < 0 || (size_t)w >= size - n) {
+      return 0;
+    }
+    n += (size_t)w;
+  }
   // What is missing of each part, in order, the ranges that touch made one (a part cut in two is one again).
   for(int i = 0; i < m->segs; i++) {
     const bg_seg_t* s = &m->seg[i];

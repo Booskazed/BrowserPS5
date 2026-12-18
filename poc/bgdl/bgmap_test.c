@@ -44,6 +44,16 @@ main(void) {
         "written again as it was, with \"bg 1\"");
   check(!parse(text) && m.segs == 2, "and read again");
 
+  // bgdl writing it in order on its drive (main.c, SEQ_SLOTS): "seq", read, written again, its misses the same.
+  check(!parse(HEAD "bg 1\nseq 123456\nmiss 100 200\nhave 999999900\nend\n") && m.seq && m.seq_at == 123456 && m.segs == 1,
+        "\"seq\" is read");
+  m.seq_at = 654321;
+  n = bg_map_text(&m, text, sizeof(text));
+  check(n && !strcmp(text, HEAD "bg 1\nseq 654321\nmiss 100 200\nhave 999999900\nend\n"), "\"seq\" written again, once");
+  check(parse(HEAD "seq 2000000000\nend\n") != 0, "a \"seq\" past its end is refused");
+  check(parse(HEAD "seq x\nend\n") != 0, "a \"seq\" that is not a number is refused");
+  check(!parse(HEAD "miss 1 2\nend\n") && !m.seq, "no \"seq\": not in order");
+
   m.seg[0].got = 100;  // part 0 all in
   m.seg[1].got = 1000;
   bg_map_text(&m, text, sizeof(text));
