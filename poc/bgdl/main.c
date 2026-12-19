@@ -1556,6 +1556,7 @@ jobs_prepare(void) {
       job_leave(j, T_DISK, "its writer could not start");
       continue;
     }
+    j->had = j->said = job_have(j);  // (counted from where it is on its drive: the log's first rate)
     say("%s: written in order into %s, from %lld (%lld MB free there)", m->name, j->seq_path, at, room >> 20);
   }
 }
