@@ -93,13 +93,21 @@ along with this program; see the file COPYING. If not, see
 // drive, which fills what is between with zeros first (TorBox for PS5 met it: 2026-12-06). So a download whose
 // folder is on another drive is written there in order, from its start, into "<dir>/.parcial/<N-T>.bgdl" (not a
 // ".part" one: the browser's partial_clean() leaves it alone): what the partial already has is copied from it,
-// what it misses comes in pieces of SEQ_CHUNK, several at once, each held until the bytes before it are written
-// (SEQ_SLOTS of them at most: 512 MiB). The map says how far it is ("seq"); the partial and its "miss" lines stay
+// what it misses comes in pieces of seq_chunk, several at once, each held until the bytes before it are written
+// (SEQ_SLOTS of them at most: 384 MiB). The map says how far it is ("seq"); the partial and its "miss" lines stay
 // as they were, for the browser to go on from if bgdl cannot. All in: the file is renamed into its folder (the
 // same drive) and the partial removed.
-#define SEQ_SLOTS  8
+// The writes are a thread's of their own (seq_writer()): written by the thread that reads the connections, the
+// drive's time was the connections' too (2026-12-19: 22-33 MB/s, where the same server gave 36-46 into the
+// console's drive). The thread syncs the file every SEQ_SYNC bytes or SEQ_SYNC_MS, and the map says only what was
+// synced.
+#define SEQ_SLOTS  12
 #define SEQ_STEP   (8LL << 20)    // what is written (or copied from the partial) at once
-static long long seq_chunk = 64LL << 20;
+#define SEQ_SYNC   (1LL << 30)
+#define SEQ_SYNC_MS 10000
+static long long seq_chunk = 32LL << 20;
+static pthread_mutex_t seq_lock = PTHREAD_MUTEX_INITIALIZER;  // a job's cursor and chunks, between the two threads
+static pthread_cond_t seq_wake = PTHREAD_COND_INITIALIZER;
 
 enum { J_RUN, J_DONE, J_LEFT };
 enum { T_START, T_DONE, T_KEPT, T_LEFT, T_DISK, T_STILL, T_ROOM, T_COUNT };
@@ -109,6 +117,7 @@ typedef struct chunk {  // a piece asked for in order (seq): [from, to), got byt
   char* buf;
   int conn;             // its connection's index, or -1
   int used;
+  int drained;          // all written while its connection was still there: free once it ends (conn_drop())
 } chunk_t;
 
 typedef struct job {
@@ -133,6 +142,11 @@ typedef struct job {
   long long cursor;      // its first bytes there
   long long next;        // the first byte no chunk has yet
   chunk_t ck[SEQ_SLOTS];
+  pthread_t writer;      // seq_writer()
+  int wrun, wstop, wdone;
+  int wkind;             // what went wrong there (T_DISK, T_LEFT), 0: nothing
+  char werr[200];
+  long long synced;      // what of it is synced on its drive (the map says that much: save_map())
 } job_t;
 
 typedef struct conn {
@@ -325,12 +339,10 @@ static int
 save_map(job_t* j) {
   static char text[BG_HEAD + BG_SEGS * 48 + 256];
 
-  if(j->seq && j->sfd >= 0) {  // (its partial is only read)
-    if(fsync(j->sfd)) {
-      say("%s: its file on its drive could not be synced (%s): its map stays as it was", j->map.name, strerror(errno));
-      return 0;
-    }
-    j->map.seq_at = j->cursor;
+  if(j->seq) {  // (its partial is only read; its file is synced by its writer: seq_writer())
+    pthread_mutex_lock(&seq_lock);
+    j->map.seq_at = j->synced;
+    pthread_mutex_unlock(&seq_lock);
   } else if(j->fd >= 0 && fsync(j->fd)) {
     say("%s: its file could not be synced (%s): its map stays as it was", j->map.name, strerror(errno));
     return 0;
@@ -477,16 +489,21 @@ on_body(char* data, size_t size, size_t count, void* arg) {
   if(!c->fine) {
     return 0;
   }
-  if(c->ck >= 0) {  // (seq) into its chunk, held until the bytes before it are written (seq_advance())
+  if(c->ck >= 0) {  // (seq) into its chunk, held until the bytes before it are written (seq_writer())
     chunk_t* k = &j->ck[c->ck];
-    const long long left = k->to - k->from - k->got;
+    pthread_mutex_lock(&seq_lock);  // (its writer reads got; what is after it is this thread's alone)
+    const long long left = k->to - k->from - k->got, got = k->got;
+    char* buf = k->buf;
+    pthread_mutex_unlock(&seq_lock);
     size_t take = n;
     if((long long)take >= left) {
       take = (size_t)left;
       c->capped = 1;
     }
-    memcpy(k->buf + k->got, data, take);
+    memcpy(buf + got, data, take);
+    pthread_mutex_lock(&seq_lock);
     k->got += (long long)take;
+    pthread_mutex_unlock(&seq_lock);
     j->bytes_ms = now_ms();
     j->hard = 0;
     if(j->trouble) {
@@ -628,8 +645,16 @@ conn_drop(conn_t* c) {
   job_t* j = c->job;
   int written = 1;
 
-  if(c->ck >= 0) {  // (seq: its bytes stay in its chunk)
-    j->ck[c->ck].conn = -1;
+  if(c->ck >= 0) {  // (seq: its bytes stay in its chunk; one its writer is done with is free now)
+    chunk_t* k = &j->ck[c->ck];
+    pthread_mutex_lock(&seq_lock);
+    k->conn = -1;
+    if(k->drained) {
+      free(k->buf);
+      memset(k, 0, sizeof(*k));
+      k->conn = -1;
+    }
+    pthread_mutex_unlock(&seq_lock);
   } else {
     bg_seg_t* s = &j->map.seg[c->seg];
     written = c->broke ? 0 : flush(c);
@@ -696,6 +721,7 @@ job_have(const job_t* j) {
   if(!j->seq) {
     return m->total - bg_map_missing(m);
   }
+  pthread_mutex_lock(&seq_lock);
   long long have = j->cursor;
   for(long long x = j->cursor, end; x < m->total; x = end) {
     if(!miss_at(j, x, &end)) {
@@ -707,9 +733,12 @@ job_have(const job_t* j) {
       have += j->ck[i].got - j->ck[i].written;
     }
   }
+  pthread_mutex_unlock(&seq_lock);
   return have;
 }
 
+
+static void seq_stop(job_t* j);
 
 static void
 job_leave(job_t* j, int what, const char* why) {
@@ -718,6 +747,10 @@ job_leave(job_t* j, int what, const char* why) {
       conn_drop(&conns[i]);
       memset(&conns[i], 0, sizeof(conns[i]));
     }
+  }
+  seq_stop(j);  // (its writer done before its map says how far it is)
+  if(j->seq && j->sfd >= 0 && !fsync(j->sfd)) {
+    j->synced = j->cursor;
   }
   save_map(j);
   const long long have = job_have(j);
@@ -849,6 +882,159 @@ pwrite_all(int fd, const char* from, long long n, long long at) {
 }
 
 
+// (seq) Its writer: the next bytes in order onto its drive, from its partial where it has them, from the chunk
+// there otherwise (once that holds SEQ_STEP of them, or all of its own), synced now and then (save_map() says only
+// what is), until it is all there (wdone), something goes wrong (wkind) or it is told to stop (seq_stop()).
+static void*
+seq_writer(void* arg) {
+  job_t* j = (job_t*)arg;
+  char* copy = (char*)malloc(SEQ_STEP);
+  long long unsynced = 0;
+  double synced_ms = now_ms();
+
+  pthread_mutex_lock(&seq_lock);
+  if(!copy) {
+    j->wkind = T_DISK;
+    snprintf(j->werr, sizeof(j->werr), "no memory for its writer");
+  }
+  while(copy && !j->wstop && !j->wkind && !j->wdone) {
+    const long long at = j->cursor, total = j->map.total;
+    long long end, n = 0;
+    int fine = 1;
+    if(at >= total) {  // all there: synced once more, and done
+      pthread_mutex_unlock(&seq_lock);
+      fine = !fsync(j->sfd);
+      pthread_mutex_lock(&seq_lock);
+      if(fine) {
+        j->synced = total;
+        j->wdone = 1;
+      } else {
+        j->wkind = T_DISK;
+        snprintf(j->werr, sizeof(j->werr), "its file on its drive could not be synced (%s)", strerror(errno));
+      }
+      break;
+    }
+    if(!miss_at(j, at, &end)) {  // its partial has it
+      n = end - at < SEQ_STEP ? end - at : SEQ_STEP;
+      pthread_mutex_unlock(&seq_lock);
+      const int read = pread_all(j->fd, copy, n, at);
+      const int err = errno;
+      fine = read && pwrite_all(j->sfd, copy, n, at);
+      pthread_mutex_lock(&seq_lock);
+      if(!fine) {
+        j->wkind = read ? T_DISK : T_LEFT;
+        snprintf(j->werr, sizeof(j->werr), read ? "its file on its drive could not be written (%s)"
+                                                : "its partial could not be read (%s)", strerror(read ? errno : err));
+        break;
+      }
+      j->cursor = at + n;
+    } else {
+      chunk_t* k = 0;
+      for(int i = 0; i < SEQ_SLOTS && !k; i++) {
+        k = j->ck[i].used && !j->ck[i].drained && j->ck[i].from + j->ck[i].written == at ? &j->ck[i] : 0;
+      }
+      const long long size = k ? k->to - k->from : 0, held = k ? k->got - k->written : 0;
+      if(!k || (held < SEQ_STEP && k->got < size) || held <= 0) {  // nothing to write yet
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += 20 * 1000 * 1000;
+        if(until.tv_nsec >= 1000000000) {
+          until.tv_sec++;
+          until.tv_nsec -= 1000000000;
+        }
+        pthread_cond_timedwait(&seq_wake, &seq_lock, &until);
+        continue;
+      }
+      n = held < SEQ_STEP ? held : SEQ_STEP;
+      const char* from = k->buf + k->written;
+      pthread_mutex_unlock(&seq_lock);
+      fine = pwrite_all(j->sfd, from, n, at);
+      pthread_mutex_lock(&seq_lock);
+      if(!fine) {
+        j->wkind = T_DISK;
+        snprintf(j->werr, sizeof(j->werr), "its file on its drive could not be written (%s)", strerror(errno));
+        break;
+      }
+      k->written += n;
+      j->cursor = at + n;
+      if(k->written == size) {  // its memory back; its slot too once its connection is gone
+        if(k->conn < 0) {
+          free(k->buf);
+          memset(k, 0, sizeof(*k));
+          k->conn = -1;
+        } else {
+          k->drained = 1;
+        }
+      }
+    }
+    unsynced += n;
+    if(unsynced >= SEQ_SYNC || (unsynced && now_ms() - synced_ms >= SEQ_SYNC_MS)) {
+      const long long upto = j->cursor;
+      pthread_mutex_unlock(&seq_lock);
+      fine = !fsync(j->sfd);
+      pthread_mutex_lock(&seq_lock);
+      if(!fine) {
+        j->wkind = T_DISK;
+        snprintf(j->werr, sizeof(j->werr), "its file on its drive could not be synced (%s)", strerror(errno));
+        break;
+      }
+      j->synced = upto > j->synced ? upto : j->synced;
+      unsynced = 0;
+      synced_ms = now_ms();
+    }
+  }
+  pthread_mutex_unlock(&seq_lock);
+  free(copy);
+  return 0;
+}
+
+
+static int
+seq_start(job_t* j) {
+  j->wstop = j->wdone = j->wkind = 0;
+  j->synced = j->cursor;
+  j->wrun = !pthread_create(&j->writer, 0, seq_writer, j);
+  return j->wrun;
+}
+
+
+// Its writer told to stop and waited for (what it was writing is written).
+static void
+seq_stop(job_t* j) {
+  if(!j->wrun) {
+    return;
+  }
+  pthread_mutex_lock(&seq_lock);
+  j->wstop = 1;
+  pthread_cond_broadcast(&seq_wake);
+  pthread_mutex_unlock(&seq_lock);
+  pthread_join(j->writer, 0);
+  j->wrun = 0;
+}
+
+
+static void seq_finish(job_t* j);
+
+// (seq, from the loop) What its writer says: all there (and no connection left), or what went wrong.
+static void
+seq_check(job_t* j) {
+  char why[200];
+
+  if(!j->seq || j->state != J_RUN) {
+    return;
+  }
+  pthread_mutex_lock(&seq_lock);
+  const int kind = j->wkind, done = j->wdone;
+  snprintf(why, sizeof(why), "%s", j->werr);
+  pthread_mutex_unlock(&seq_lock);
+  if(kind) {
+    job_leave(j, kind, why);
+  } else if(done && !j->active) {
+    seq_finish(j);
+  }
+}
+
+
 // (seq) Every byte is on its drive: the file into its folder there, its partial and map gone.
 static void
 seq_finish(job_t* j) {
@@ -856,6 +1042,7 @@ seq_finish(job_t* j) {
   struct stat st;
   char to[1200];
 
+  seq_stop(j);
   const int synced = !fsync(j->sfd);
   const int whole = !fstat(j->sfd, &st) && st.st_size == m->total;
   close(j->sfd);
@@ -887,77 +1074,13 @@ seq_finish(job_t* j) {
 }
 
 
-// (seq) The next bytes in order onto its drive: from its partial where it has them, from the chunk there
-// otherwise (once it holds SEQ_STEP of them, or all of its own). 1: something was done (more may be waiting).
-static int
-seq_advance(job_t* j) {
-  static char* copy;
-  long long end;
-
-  if(!j->seq || j->state != J_RUN) {
-    return 0;
-  }
-  if(j->cursor >= j->map.total) {
-    if(!j->active) {
-      seq_finish(j);
-    }
-    return 0;
-  }
-  if(!miss_at(j, j->cursor, &end)) {  // its partial has it
-    const long long n = end - j->cursor < SEQ_STEP ? end - j->cursor : SEQ_STEP;
-    if(!copy && !(copy = (char*)malloc(SEQ_STEP))) {
-      return 0;
-    }
-    if(!pread_all(j->fd, copy, n, j->cursor)) {
-      char why[160];
-      snprintf(why, sizeof(why), "its partial could not be read at %lld (%s)", j->cursor, strerror(errno));
-      job_leave(j, T_LEFT, why);
-      return 0;
-    }
-    if(!pwrite_all(j->sfd, copy, n, j->cursor)) {
-      char why[160];
-      snprintf(why, sizeof(why), "its file on its drive could not be written (%s)", strerror(errno));
-      job_leave(j, T_DISK, why);
-      return 0;
-    }
-    j->cursor += n;
-    return 1;
-  }
-  for(int i = 0; i < SEQ_SLOTS; i++) {
-    chunk_t* k = &j->ck[i];
-    if(!k->used || k->from + k->written != j->cursor) {
-      continue;
-    }
-    const long long size = k->to - k->from, held = k->got - k->written;
-    if(held < SEQ_STEP && k->got < size) {
-      return 0;
-    }
-    const long long n = held < SEQ_STEP ? held : SEQ_STEP;
-    if(!pwrite_all(j->sfd, k->buf + k->written, n, j->cursor)) {
-      char why[160];
-      snprintf(why, sizeof(why), "its file on its drive could not be written (%s)", strerror(errno));
-      job_leave(j, T_DISK, why);
-      return 0;
-    }
-    k->written += n;
-    j->cursor += n;
-    if(k->written == size) {
-      free(k->buf);
-      memset(k, 0, sizeof(*k));
-      k->conn = -1;
-    }
-    return 1;
-  }
-  return 0;
-}
-
-
 // (seq) Connections for the chunks: one whose connection ended first (the earliest), then new ones, in order.
 static void
 seq_pump(job_t* j) {
   const double now = now_ms();
   int started = 0;
 
+  pthread_mutex_lock(&seq_lock);  // (its writer frees the chunks it is done with)
   while(j->state == J_RUN && j->active < j->limit && now >= j->hold_ms && !(j->trouble && (j->active || started))) {
     int pick = -1, free_one = -1;
     for(int i = 0; i < SEQ_SLOTS; i++) {
@@ -1006,6 +1129,7 @@ seq_pump(job_t* j) {
     }
     started++;
   }
+  pthread_mutex_unlock(&seq_lock);
 }
 
 
@@ -1108,6 +1232,12 @@ stop_all(void) {
   for(int i = 0; i < job_count; i++) {
     job_t* j = &jobs[i];
     if(j->state == J_RUN) {
+      if(j->seq) {  // what it was writing written and synced, then its map
+        seq_stop(j);
+        if(j->sfd >= 0 && !fsync(j->sfd)) {
+          j->synced = j->cursor;
+        }
+      }
       saved += save_map(j);
       const long long have = job_have(j);
       close(j->fd);
@@ -1422,6 +1552,10 @@ jobs_prepare(void) {
       job_leave(j, T_ROOM, why);
       continue;
     }
+    if(!seq_start(j)) {
+      job_leave(j, T_DISK, "its writer could not start");
+      continue;
+    }
     say("%s: written in order into %s, from %lld (%lld MB free there)", m->name, j->seq_path, at, room >> 20);
   }
 }
@@ -1597,15 +1731,14 @@ main(void) {
 
   double saved_ms = now_ms(), said_ms = now_ms();
   for(;;) {
-    int running = 0, busy = 0;
+    int running = 0, seq = 0;
     for(int i = 0; i < job_count; i++) {
       job_t* j = &jobs[i];
       if(j->state == J_RUN && !j->seq && !j->active && bg_map_done(&j->map)) {
         job_finish(j);
       }
-      for(int k = 0; k < 4 && seq_advance(j); k++) {  // (a few steps, then the connections again)
-        busy = 1;
-      }
+      seq_check(j);
+      seq = seq || (j->seq && j->state == J_RUN);
       if(j->state == J_RUN) {
         pump(j);
         running++;
@@ -1616,7 +1749,7 @@ main(void) {
     }
     struct curl_waitfd extra = {listen_fd, CURL_WAIT_POLLIN, 0};
     int ready = 0;
-    curl_multi_poll(multi, &extra, 1, busy ? 0 : 1000, &ready);
+    curl_multi_poll(multi, &extra, 1, seq ? 100 : 1000, &ready);  // (a writer frees chunks: their slots soon)
     if(extra.revents & CURL_WAIT_POLLIN) {
       control();
     }
