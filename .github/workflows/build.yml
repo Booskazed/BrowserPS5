@@ -39,6 +39,27 @@ jobs:
           ls /opt/ps5-payload-sdk/target/user/homebrew/lib | grep -E '^lib(curl|psl|ssl|crypto|z|lzma|archive|bz2|zstd|lz4|xml2|iconv|b2)\.a$'
           grep -h -E '^(Libs|Requires)' /opt/ps5-payload-sdk/target/user/homebrew/lib/pkgconfig/libarchive.pc || true
 
+      # The pacbrew tarball is v0.41.1 (2026-10-10), built from the SDK's branch head of that
+      # day: its crt/kernel.c stops at 13.60, so a payload it builds returns -ENOSYS on 14.xx.
+      # The SDK's own master is laid on top for the kernel offsets, as kraken-mount does. The
+      # ports (libcurl, libssl, libarchive...) and pacbrew's libc++ stay: libcxx.sh is NOT run,
+      # so the C++ ABI WebKit links against is untouched.
+      - name: SDK master on top (kernel offsets up to FW 14.42, not in a release yet)
+        env:
+          SDK_COMMIT: dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0
+          SDK_SRC_SHA256: f7c0c8f221c4634355576b4e12d83bda072df0f0614e77147828bc43c6cb1955
+          LLVM_CONFIG: /usr/bin/llvm-config-18
+        run: |
+          wget -q "https://github.com/ps5-payload-dev/sdk/archive/$SDK_COMMIT.tar.gz" -O sdk-src.tar.gz
+          echo "$SDK_SRC_SHA256  sdk-src.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/sdk-src"
+          tar xf sdk-src.tar.gz -C "$RUNNER_TEMP/sdk-src" --strip-components=1
+          rm sdk-src.tar.gz
+          grep -q 'case 0x14420000' "$RUNNER_TEMP/sdk-src/crt/kernel.c"
+          sudo -E make -C "$RUNNER_TEMP/sdk-src" DESTDIR="$PS5_PAYLOAD_SDK" install
+          # the overlay must not have taken the ports away
+          ls "$PS5_PAYLOAD_SDK/target/user/homebrew/lib" | grep -E '^lib(curl|ssl|crypto|archive)\.a$'
+
       - name: The engine and the title of the release
         env:
           GH_TOKEN: ${{ github.token }}
